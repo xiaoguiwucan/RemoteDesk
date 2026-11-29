@@ -13713,10 +13713,21 @@ index 7dedeb3..1f7e362 100644
          if ([inputText isEqual:@""]) {
              LiSendKeyboardEvent(0x08, KEY_ACTION_DOWN, 0);
 diff --git a/Limelight/Limelight-Info.plist b/Limelight/Limelight-Info.plist
-index 963c433..2c6e1cc 100644
+index 963c433..0540796 100644
 --- a/Limelight/Limelight-Info.plist
 +++ b/Limelight/Limelight-Info.plist
-@@ -49,23 +49,53 @@
+@@ -26,6 +26,10 @@
+ 	<string>????</string>
+ 	<key>CFBundleVersion</key>
+ 	<string>$(CURRENT_PROJECT_VERSION)</string>
++	<key>UIBackgroundModes</key>
++	<array>
++		<string>audio</string>
++	</array>
+ 	<key>GCSupportedGameControllers</key>
+ 	<array>
+ 		<dict>
+@@ -49,23 +53,53 @@
  		<true/>
  	</dict>
  	<key>NSBluetoothAlwaysUsageDescription</key>
@@ -13777,7 +13788,7 @@ index 963c433..2c6e1cc 100644
  	<key>UIRequiredDeviceCapabilities</key>
  	<array>
  		<string>armv7</string>
-@@ -76,6 +106,7 @@
+@@ -76,6 +110,7 @@
  	<true/>
  	<key>UISupportedInterfaceOrientations</key>
  	<array>
@@ -13785,7 +13796,7 @@ index 963c433..2c6e1cc 100644
  		<string>UIInterfaceOrientationLandscapeLeft</string>
  		<string>UIInterfaceOrientationLandscapeRight</string>
  	</array>
-@@ -83,6 +114,7 @@
+@@ -83,6 +118,7 @@
  	<array>
  		<string>UIInterfaceOrientationLandscapeLeft</string>
  		<string>UIInterfaceOrientationLandscapeRight</string>
@@ -20457,6 +20468,293 @@ index 0000000..06fd701
 +}
 +
 +@end
+diff --git a/Limelight/RemoteDesk/RDPictureInPicture.h b/Limelight/RemoteDesk/RDPictureInPicture.h
+new file mode 100644
+index 0000000..046a4c5
+--- /dev/null
++++ b/Limelight/RemoteDesk/RDPictureInPicture.h
+@@ -0,0 +1,55 @@
++//
++//  RDPictureInPicture.h
++//  远程桌面：画中画悬浮窗 + 切到后台时保持连接
++//
++//  画中画用系统的 AVPictureInPictureController，直接把显示远程画面的 AVSampleBufferDisplayLayer
++//  交给系统（iOS 15+）。小窗里只能看、不能操作，这是系统的规定。
++//  App 在后台时要靠“正在播放声音”才不被 iOS 冻结：保持连接期间放一段静音（和其他 App 混音，
++//  不打断用户正在听的音乐）。Info.plist 里要声明 UIBackgroundModes = audio。
++//
++
++#import <UIKit/UIKit.h>
++#import <AVFoundation/AVFoundation.h>
++
++NS_ASSUME_NONNULL_BEGIN
++
++@class RDPictureInPicture;
++
++@protocol RDPictureInPictureDelegate <NSObject>
++- (void)pictureInPictureWillStart:(RDPictureInPicture*)pip;
++- (void)pictureInPictureDidStop:(RDPictureInPicture*)pip;
++@optional
++- (void)pictureInPicture:(RDPictureInPicture*)pip failedToStartWithError:(NSError*)error;
++@end
++
++@interface RDPictureInPicture : NSObject
++
++// 这台手机能不能用画中画（iOS 15 以上、系统支持）
+++ (BOOL)isSupported;
++
++// 设置：回到主屏幕时自动变成画中画（默认开）
++@property (class, nonatomic) BOOL autoStartEnabled;
++
++// 设置：切到后台后保持连接多少分钟。0 = 不保持（马上断开，回来再连）；-1 = 一直保持；默认 5
++@property (class, nonatomic) NSInteger backgroundKeepMinutes;
++
++// 后台保活用的静音音频：开着时 App 在后台不会被冻结
+++ (void)setKeepAliveAudioPlaying:(BOOL)playing;
++
++- (instancetype)initWithDelegate:(id<RDPictureInPictureDelegate>)delegate;
++
++// 每次新连接（或画面图层重建）都要把新的图层交过来
++- (void)attachLayer:(AVSampleBufferDisplayLayer*)layer;
++
++// 读一次设置，更新“回桌面时自动画中画”
++- (void)updateAutoStart;
++
++@property (nonatomic, readonly) BOOL active;     // 画中画正在显示（含开始过程中）
++@property (nonatomic, readonly) BOOL possible;   // 现在能不能开始
++
++- (BOOL)start;
++- (void)stop;
++
++@end
++
++NS_ASSUME_NONNULL_END
+diff --git a/Limelight/RemoteDesk/RDPictureInPicture.m b/Limelight/RemoteDesk/RDPictureInPicture.m
+new file mode 100644
+index 0000000..4b642d9
+--- /dev/null
++++ b/Limelight/RemoteDesk/RDPictureInPicture.m
+@@ -0,0 +1,220 @@
++//
++//  RDPictureInPicture.m
++//  远程桌面：画中画悬浮窗 + 切到后台时保持连接
++//
++
++#import "RDPictureInPicture.h"
++#import <AVKit/AVKit.h>
++
++static NSString* const kAutoPiPKey = @"RDAutoPiP";
++static NSString* const kKeepMinutesKey = @"RDBackgroundKeepMinutes";
++
++@interface RDPictureInPicture () <AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate>
++@end
++
++@implementation RDPictureInPicture {
++    __weak id<RDPictureInPictureDelegate> _delegate;
++    id _controller;   // AVPictureInPictureController（iOS 15+）
++    __weak AVSampleBufferDisplayLayer* _layer;
++    BOOL _active;
++}
++
++#pragma mark - 设置
++
+++ (BOOL)isSupported {
++    if (@available(iOS 15.0, *)) {
++        return [AVPictureInPictureController isPictureInPictureSupported];
++    }
++    return NO;
++}
++
+++ (BOOL)autoStartEnabled {
++    NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
++    return [d objectForKey:kAutoPiPKey] ? [d boolForKey:kAutoPiPKey] : YES;
++}
++
+++ (void)setAutoStartEnabled:(BOOL)on {
++    [NSUserDefaults.standardUserDefaults setBool:on forKey:kAutoPiPKey];
++}
++
+++ (NSInteger)backgroundKeepMinutes {
++    NSUserDefaults* d = NSUserDefaults.standardUserDefaults;
++    return [d objectForKey:kKeepMinutesKey] ? [d integerForKey:kKeepMinutesKey] : 5;
++}
++
+++ (void)setBackgroundKeepMinutes:(NSInteger)minutes {
++    [NSUserDefaults.standardUserDefaults setInteger:minutes forKey:kKeepMinutesKey];
++}
++
++#pragma mark - 后台保活：静音音频
++
++// 1 秒 8 kHz 单声道 16 位的静音 WAV，循环播放
+++ (NSData*)silentWav {
++    const uint32_t rate = 8000, samples = 8000;
++    const uint32_t dataBytes = samples * 2;
++    NSMutableData* d = [NSMutableData dataWithCapacity:44 + dataBytes];
++    uint32_t u32; uint16_t u16;
++    [d appendBytes:"RIFF" length:4];
++    u32 = 36 + dataBytes; [d appendBytes:&u32 length:4];
++    [d appendBytes:"WAVEfmt " length:8];
++    u32 = 16; [d appendBytes:&u32 length:4];
++    u16 = 1; [d appendBytes:&u16 length:2];            // PCM
++    u16 = 1; [d appendBytes:&u16 length:2];            // 单声道
++    u32 = rate; [d appendBytes:&u32 length:4];
++    u32 = rate * 2; [d appendBytes:&u32 length:4];     // 每秒字节数
++    u16 = 2; [d appendBytes:&u16 length:2];            // 每帧字节数
++    u16 = 16; [d appendBytes:&u16 length:2];           // 位深
++    [d appendBytes:"data" length:4];
++    u32 = dataBytes; [d appendBytes:&u32 length:4];
++    [d increaseLengthBy:dataBytes];                    // 全 0 = 静音
++    return d;
++}
++
+++ (void)setKeepAliveAudioPlaying:(BOOL)playing {
++    static AVAudioPlayer* player;
++    if (playing) {
++        if (player.isPlaying) {
++            return;
++        }
++        AVAudioSession* session = AVAudioSession.sharedInstance;
++        // 和远程声音同一个设置：播放类，和其他 App 混音
++        [session setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
++        [session setActive:YES error:nil];
++        if (player == nil) {
++            NSError* err = nil;
++            player = [[AVAudioPlayer alloc] initWithData:[self silentWav] fileTypeHint:AVFileTypeWAVE error:&err];
++            if (player == nil) {
++                Log(LOG_W, @"Keep-alive audio unavailable: %@", err);
++                return;
++            }
++            player.numberOfLoops = -1;
++            player.volume = 0;
++        }
++        [player play];
++        Log(LOG_I, @"Keep-alive audio started");
++    } else if (player.isPlaying) {
++        [player stop];
++        Log(LOG_I, @"Keep-alive audio stopped");
++    }
++}
++
++#pragma mark - 画中画
++
++- (instancetype)initWithDelegate:(id<RDPictureInPictureDelegate>)delegate {
++    self = [super init];
++    _delegate = delegate;
++    return self;
++}
++
++- (void)attachLayer:(AVSampleBufferDisplayLayer*)layer {
++    if (layer == nil || layer == _layer || ![RDPictureInPicture isSupported]) {
++        return;
++    }
++    if (@available(iOS 15.0, *)) {
++        _layer = layer;
++        AVPictureInPictureControllerContentSource* source =
++            [[AVPictureInPictureControllerContentSource alloc] initWithSampleBufferDisplayLayer:layer playbackDelegate:self];
++        AVPictureInPictureController* c = _controller;
++        if (c == nil) {
++            c = [[AVPictureInPictureController alloc] initWithContentSource:source];
++            c.delegate = self;
++            c.requiresLinearPlayback = YES;   // 直播画面：不显示快进快退
++            _controller = c;
++        } else {
++            c.contentSource = source;
++        }
++        [self updateAutoStart];
++    }
++}
++
++- (void)updateAutoStart {
++    if (@available(iOS 15.0, *)) {
++        AVPictureInPictureController* c = _controller;
++        c.canStartPictureInPictureAutomaticallyFromInline = RDPictureInPicture.autoStartEnabled;
++    }
++}
++
++- (BOOL)active {
++    return _active;
++}
++
++- (BOOL)possible {
++    if (@available(iOS 15.0, *)) {
++        return ((AVPictureInPictureController*)_controller).isPictureInPicturePossible;
++    }
++    return NO;
++}
++
++- (BOOL)start {
++    if (@available(iOS 15.0, *)) {
++        AVPictureInPictureController* c = _controller;
++        if (c == nil || !c.isPictureInPicturePossible) {
++            Log(LOG_W, @"Picture in picture not possible right now");
++            return NO;
++        }
++        [c startPictureInPicture];
++        return YES;
++    }
++    return NO;
++}
++
++- (void)stop {
++    if (@available(iOS 15.0, *)) {
++        AVPictureInPictureController* c = _controller;
++        if (c.isPictureInPictureActive) {
++            [c stopPictureInPicture];
++        }
++    }
++}
++
++#pragma mark AVPictureInPictureSampleBufferPlaybackDelegate（直播画面：一直在播，没有进度）
++
++- (void)pictureInPictureController:(AVPictureInPictureController*)controller setPlaying:(BOOL)playing API_AVAILABLE(ios(15.0)) {
++    // 小窗上的播放 / 暂停按钮：远程画面不能暂停，忽略
++}
++
++- (CMTimeRange)pictureInPictureControllerTimeRangeForPlayback:(AVPictureInPictureController*)controller API_AVAILABLE(ios(15.0)) {
++    return CMTimeRangeMake(kCMTimeNegativeInfinity, kCMTimePositiveInfinity);
++}
++
++- (BOOL)pictureInPictureControllerIsPlaybackPaused:(AVPictureInPictureController*)controller API_AVAILABLE(ios(15.0)) {
++    return NO;
++}
++
++- (void)pictureInPictureController:(AVPictureInPictureController*)controller didTransitionToRenderSize:(CMVideoDimensions)newRenderSize API_AVAILABLE(ios(15.0)) {
++}
++
++- (void)pictureInPictureController:(AVPictureInPictureController*)controller skipByInterval:(CMTime)skipInterval completionHandler:(void (^)(void))completionHandler API_AVAILABLE(ios(15.0)) {
++    completionHandler();
++}
++
++#pragma mark AVPictureInPictureControllerDelegate
++
++- (void)pictureInPictureControllerWillStartPictureInPicture:(AVPictureInPictureController*)controller {
++    Log(LOG_I, @"Picture in picture starting");
++    _active = YES;
++    [_delegate pictureInPictureWillStart:self];
++}
++
++- (void)pictureInPictureControllerDidStopPictureInPicture:(AVPictureInPictureController*)controller {
++    Log(LOG_I, @"Picture in picture stopped");
++    _active = NO;
++    [_delegate pictureInPictureDidStop:self];
++}
++
++- (void)pictureInPictureController:(AVPictureInPictureController*)controller failedToStartPictureInPictureWithError:(NSError*)error {
++    Log(LOG_W, @"Picture in picture failed to start: %@", error);
++    _active = NO;
++    if ([_delegate respondsToSelector:@selector(pictureInPicture:failedToStartWithError:)]) {
++        [_delegate pictureInPicture:self failedToStartWithError:error];
++    }
++    [_delegate pictureInPictureDidStop:self];
++}
++
++// 点小窗上的“回到 App”：画面层回到原位
++- (void)pictureInPictureController:(AVPictureInPictureController*)controller
++    restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(void (^)(BOOL))completionHandler {
++    completionHandler(YES);
++}
++
++@end
 diff --git a/Limelight/RemoteDesk/RDRecentListView.h b/Limelight/RemoteDesk/RDRecentListView.h
 new file mode 100644
 index 0000000..369064e
@@ -22130,10 +22428,10 @@ index 0000000..5c44850
 +NS_ASSUME_NONNULL_END
 diff --git a/Limelight/RemoteDesk/RDSettingsViewController.m b/Limelight/RemoteDesk/RDSettingsViewController.m
 new file mode 100644
-index 0000000..cfd7644
+index 0000000..ac6f931
 --- /dev/null
 +++ b/Limelight/RemoteDesk/RDSettingsViewController.m
-@@ -0,0 +1,406 @@
+@@ -0,0 +1,428 @@
 +//
 +//  RDSettingsViewController.m
 +//  远程桌面：中文设置页
@@ -22150,6 +22448,10 @@ index 0000000..cfd7644
 +#import "RDMagnifierView.h"
 +#import "RDMultiFingerGesture.h"
 +#import "RDAppLock.h"
++#import "RDPictureInPicture.h"
++
++// 切到后台后保持连接（分钟）：关 / 5 / 30 / 一直
++static const NSInteger kKeepMinutes[] = {0, 5, 30, -1};
 +
 +// 画质档位（码率，kbps）
 +static const NSInteger kQualityBitrates[] = {5000, 15000, 30000, 60000};
@@ -22319,7 +22621,7 @@ index 0000000..cfd7644
 +
 +- (NSInteger)tableView:(UITableView*)tableView numberOfRowsInSection:(NSInteger)section {
 +    switch (section) {
-+        case RDSectionConnect: return 2;
++        case RDSectionConnect: return RDPictureInPicture.isSupported ? 4 : 3;
 +        case RDSectionVideo: return 3;
 +        case RDSectionInput: return 6;
 +        case RDSectionDisplay: return 3;
@@ -22346,7 +22648,7 @@ index 0000000..cfd7644
 +- (NSString*)tableView:(UITableView*)tableView titleForFooterInSection:(NSInteger)section {
 +    switch (section) {
 +        case RDSectionVideo: return @"画质越高越清晰，但需要更好的网络。外网建议“标准”，家里 Wi-Fi 可选“高清”或“超清”。修改后下次连接生效。";
-+        case RDSectionConnect: return @"关闭“自动连接”时，打开 App 会先停在电脑列表，点“连接”才开始连接。“显示公网 IP”关闭时，电脑的公网 / 中转地址打码显示（例如 123.•••.•••.•••），局域网地址照常显示；电脑卡片上的小眼睛也可以随时切换。";
++        case RDSectionConnect: return @"关闭“自动连接”时，打开 App 会先停在电脑列表，点“连接”才开始连接。“显示公网 IP”关闭时，电脑的公网 / 中转地址打码显示（例如 123.•••.•••.•••），局域网地址照常显示；电脑卡片上的小眼睛也可以随时切换。\n后台保持连接：切到别的 App 后连接不断，回来马上接着用，不用重新连；超过设定的时间才断开。期间电脑画面有变化时会继续用流量，电脑上放视频时流量较大。\n回桌面时画中画：远程中上滑回到主屏幕，画面自动变成可以拖动、缩放的小窗，可以一边看电脑一边用别的 App；小窗里只能看不能操作，点小窗回到全屏。也可以在悬浮球的工具里点“画中画”。";
 +        case RDSectionInput: return @"屏幕触控：点哪里就点哪里；鼠标指针：把手机当触控板；仅观看：只看不操作。连接后也可以在工具面板里随时切换。\n放大镜：屏幕触控模式下按住拖动时，在手指上方放大显示手指下面的内容。\n多指手势：三指轻点开关键盘，四指轻点打开工具面板，三指上滑显示桌面，三指左右滑切换程序（松手切过去）。关闭后只保留三指轻点和四指轻点。";
 +        case RDSectionDisplay: return @"电脑界面大小就是 Windows 的缩放比例，数值越大字越大，连接后会自动应用。转屏动画是手机转向时、电脑切换分辨率期间的过渡效果；连接中也可以长按 Dock 上的“全部窗口”按钮切换。";
 +        case RDSectionSecurity: return [NSString stringWithFormat:@"打开后，每次打开 App 或从后台回来超过 1 分钟，都要先用%@解锁；%@不可用时可以输入手机密码。", [RDAppLock biometryName], [RDAppLock biometryName]];
@@ -22361,6 +22663,24 @@ index 0000000..cfd7644
 +
 +    switch (indexPath.section) {
 +        case RDSectionConnect: {
++            if (indexPath.row == 2) {
++                UITableViewCell* c = [self cellWithTitle:@"后台保持连接" symbol:@"clock.arrow.circlepath" color:UIColor.systemGreenColor];
++                NSInteger current = 1;
++                for (NSInteger i = 0; i < 4; i++) {
++                    if (RDPictureInPicture.backgroundKeepMinutes == kKeepMinutes[i]) current = i;
++                }
++                c.accessoryView = [self segmentWithItems:@[@"关", @"5分", @"30分", @"一直"] selected:current handler:^(NSInteger i) {
++                    RDPictureInPicture.backgroundKeepMinutes = kKeepMinutes[i];
++                }];
++                return c;
++            }
++            if (indexPath.row == 3) {
++                UITableViewCell* c = [self cellWithTitle:@"回桌面时画中画" symbol:@"pip" color:UIColor.systemBlueColor];
++                c.accessoryView = [self switchWithValue:RDPictureInPicture.autoStartEnabled handler:^(BOOL on) {
++                    RDPictureInPicture.autoStartEnabled = on;
++                }];
++                return c;
++            }
 +            if (indexPath.row == 1) {
 +                UITableViewCell* c = [self cellWithTitle:@"显示公网 IP" symbol:@"eye" color:UIColor.systemIndigoColor];
 +                c.accessoryView = [self switchWithValue:RDNetworkMonitor.showPublicIP handler:^(BOOL on) {
@@ -23147,10 +23467,10 @@ index 0000000..c348116
 +@end
 diff --git a/Limelight/RemoteDesk/RDToolPanel.h b/Limelight/RemoteDesk/RDToolPanel.h
 new file mode 100644
-index 0000000..a743d6a
+index 0000000..aaf1f63
 --- /dev/null
 +++ b/Limelight/RemoteDesk/RDToolPanel.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,56 @@
 +//
 +//  RDToolPanel.h
 +//  远程桌面：点悬浮球弹出的工具面板（竖屏从底部弹出，横屏从球所在一侧滑出）
@@ -23179,6 +23499,7 @@ index 0000000..a743d6a
 +- (void)toolPanel:(RDToolPanel*)panel didSelectBitrate:(int)kbps audioOnPC:(BOOL)audioOnPC;
 +- (void)toolPanelDidTapFiles:(RDToolPanel*)panel;
 +- (void)toolPanelDidTapScreenshot:(RDToolPanel*)panel;
++- (void)toolPanelDidTapPictureInPicture:(RDToolPanel*)panel;
 +@end
 +
 +@interface RDToolPanel : UIView
@@ -23208,10 +23529,10 @@ index 0000000..a743d6a
 +NS_ASSUME_NONNULL_END
 diff --git a/Limelight/RemoteDesk/RDToolPanel.m b/Limelight/RemoteDesk/RDToolPanel.m
 new file mode 100644
-index 0000000..fa03d03
+index 0000000..d3d3881
 --- /dev/null
 +++ b/Limelight/RemoteDesk/RDToolPanel.m
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,500 @@
 +//
 +//  RDToolPanel.m
 +//  远程桌面：点悬浮球弹出的工具面板
@@ -23547,6 +23868,9 @@ index 0000000..fa03d03
 +        }],
 +        [self tileWithTitle:@"截图" symbol:@"camera.viewfinder" tint:UIColor.systemBlueColor selected:NO handler:^{
 +            [weakSelf.delegate toolPanelDidTapScreenshot:weakSelf];
++        }],
++        [self tileWithTitle:@"画中画" symbol:@"pip.enter" tint:UIColor.systemBlueColor selected:NO handler:^{
++            [weakSelf.delegate toolPanelDidTapPictureInPicture:weakSelf];
 +        }],
 +        [self tileWithTitle:@"网络信息" symbol:@"speedometer" tint:UIColor.systemGreenColor selected:self.statsShown handler:^{
 +            [weakSelf.delegate toolPanelDidToggleStats:weakSelf];
@@ -24585,22 +24909,24 @@ index e912b57..5c82b0e 100644
  @property int serverCodecModeSupport;
  @property int width;
 diff --git a/Limelight/Stream/StreamManager.h b/Limelight/Stream/StreamManager.h
-index 277d6fe..40ed209 100644
+index 277d6fe..7bf43cb 100644
 --- a/Limelight/Stream/StreamManager.h
 +++ b/Limelight/Stream/StreamManager.h
-@@ -16,5 +16,7 @@
+@@ -16,5 +16,9 @@
  - (void) stopStream;
  
  - (NSString*) getStatsOverlayText;
 +// 远程桌面：角标用的数字。fps、drop（丢帧百分比）、rtt（毫秒，未知为 -1）；还没有数据时返回 nil
 +- (NSDictionary*) quickStats;
++// 远程桌面：这次连接的视频渲染器（连接建立前为 nil）
++- (VideoDecoderRenderer*) renderer;
  
  @end
 diff --git a/Limelight/Stream/StreamManager.m b/Limelight/Stream/StreamManager.m
-index e776fee..d1780eb 100644
+index e776fee..8b4a85d 100644
 --- a/Limelight/Stream/StreamManager.m
 +++ b/Limelight/Stream/StreamManager.m
-@@ -18,9 +18,14 @@
+@@ -18,13 +18,23 @@
  #import "IdManager.h"
  
  #include <Limelight.h>
@@ -24615,7 +24941,16 @@ index e776fee..d1780eb 100644
  
      UIView* _renderView;
      id<ConnectionCallbacks> _callbacks;
-@@ -38,6 +43,14 @@
+     Connection* _connection;
++    VideoDecoderRenderer* _renderer;
++}
++
++- (VideoDecoderRenderer*) renderer {
++    return _renderer;
+ }
+ 
+ - (id) initWithConfig:(StreamConfiguration*)config renderView:(UIView*)view connectionCallbacks:(id<ConnectionCallbacks>)callbacks {
+@@ -38,6 +48,14 @@
  }
  
  - (void)main {
@@ -24630,7 +24965,7 @@ index e776fee..d1780eb 100644
      [CryptoManager generateKeyPairUsingSSL];
      
      HttpManager* hMan = [[HttpManager alloc] initWithAddress:_config.host httpsPort:_config.httpsPort
-@@ -55,13 +68,13 @@
+@@ -55,13 +73,13 @@
          return;
      }
      else if (pairStatus == NULL || appversion == NULL || serverState == NULL) {
@@ -24646,7 +24981,7 @@ index e776fee..d1780eb 100644
          return;
      }
      
-@@ -71,7 +84,7 @@
+@@ -71,7 +89,7 @@
          // We can't directly identify Pascal, but we can look for HEVC Main10 which was added in the same generation.
          NSString* codecSupport = [serverInfoResp getStringTag:@"ServerCodecModeSupport"];
          if (codecSupport == nil || !([codecSupport intValue] & 0x200)) {
@@ -24655,7 +24990,7 @@ index e776fee..d1780eb 100644
              return;
          }
      }
-@@ -81,17 +94,43 @@
+@@ -81,17 +99,43 @@
      _config.gfeVersion = gfeVersion;
      
      // resumeApp and launchApp handle calling launchFailed
@@ -24706,7 +25041,7 @@ index e776fee..d1780eb 100644
      }
      
      // Populate RTSP session URL from launch/resume response
-@@ -99,6 +138,9 @@
+@@ -99,7 +143,11 @@
      
      // Initializing the renderer must be done on the main thread
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -24714,9 +25049,11 @@ index e776fee..d1780eb 100644
 +            return;
 +        }
          VideoDecoderRenderer* renderer = [[VideoDecoderRenderer alloc] initWithView:self->_renderView callbacks:self->_callbacks streamAspectRatio:(float)self->_config.width / (float)self->_config.height useFramePacing:self->_config.useFramePacing];
++        self->_renderer = renderer;
          self->_connection = [[Connection alloc] initWithConfig:self->_config renderer:renderer connectionCallbacks:self->_callbacks];
          NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
-@@ -108,19 +150,34 @@
+         [opQueue addOperation:self->_connection];
+@@ -108,19 +156,34 @@
  
  - (void) stopStream
  {
@@ -24755,7 +25092,7 @@ index e776fee..d1780eb 100644
          Log(LOG_E, @"Failed to parse game session");
          return FALSE;
      }
-@@ -129,16 +186,16 @@
+@@ -129,16 +192,16 @@
      return TRUE;
  }
  
@@ -24775,7 +25112,7 @@ index e776fee..d1780eb 100644
          Log(LOG_E, @"Failed to parse resume response");
          return FALSE;
      }
-@@ -147,6 +204,19 @@
+@@ -147,6 +210,19 @@
      return TRUE;
  }
  
@@ -24795,7 +25132,7 @@ index e776fee..d1780eb 100644
  - (NSString*) getStatsOverlayText {
      video_stats_t stats;
      
-@@ -161,15 +231,15 @@
+@@ -161,15 +237,15 @@
      uint32_t rtt, variance;
      NSString* latencyString;
      if (LiGetEstimatedRttInfo(&rtt, &variance)) {
@@ -24814,7 +25151,7 @@ index e776fee..d1780eb 100644
                                  stats.minHostProcessingLatency / 10.f,
                                  stats.maxHostProcessingLatency / 10.f,
                                  (float)stats.totalHostProcessingLatency / stats.framesWithHostProcessingLatency / 10.f];
-@@ -179,7 +249,7 @@
+@@ -179,7 +255,7 @@
      }
      
      float interval = stats.endTime - stats.startTime;
@@ -24823,11 +25160,28 @@ index e776fee..d1780eb 100644
              _config.width,
              _config.height,
              stats.totalFrames / interval,
+diff --git a/Limelight/Stream/VideoDecoderRenderer.h b/Limelight/Stream/VideoDecoderRenderer.h
+index 0513374..2081a88 100644
+--- a/Limelight/Stream/VideoDecoderRenderer.h
++++ b/Limelight/Stream/VideoDecoderRenderer.h
+@@ -23,4 +23,12 @@
+ 
+ - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(int)bufferType decodeUnit:(PDECODE_UNIT)du;
+ 
++// 远程桌面：显示远程画面的图层（画中画要用）；图层重建（解码出错后）时回调新图层
++@property (nonatomic, readonly) AVSampleBufferDisplayLayer* displayLayer;
++@property (nonatomic, copy) void (^displayLayerChangedHandler)(AVSampleBufferDisplayLayer* layer);
++
++// 远程桌面：App 切到后台时屏幕刷新回调会停，改由定时器取帧，连接才不会因为积压而出问题。
++// rendering = NO：取出来直接丢掉（省电、不解码）；重新显示时先要一个关键帧，在它到之前继续丢，避免花屏
++- (void)setBackground:(BOOL)background rendering:(BOOL)rendering;
++
+ @end
 diff --git a/Limelight/Stream/VideoDecoderRenderer.m b/Limelight/Stream/VideoDecoderRenderer.m
-index 5c89e5a..3494fef 100644
+index 5c89e5a..2bdb4a0 100644
 --- a/Limelight/Stream/VideoDecoderRenderer.m
 +++ b/Limelight/Stream/VideoDecoderRenderer.m
-@@ -35,29 +35,45 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
+@@ -35,29 +35,54 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
      
      CADisplayLink* _displayLink;
      BOOL framePacing;
@@ -24835,9 +25189,18 @@ index 5c89e5a..3494fef 100644
 +    // Current decoded picture size; changes mid-stream when the host resizes/rotates its display
 +    int _videoWidth;
 +    int _videoHeight;
++
++    // 远程桌面：后台取帧
++    NSTimer* _backgroundTimer;
++    BOOL _rendering;        // NO：取到的帧直接丢掉
++    BOOL _waitingForIdr;    // 重新显示后，等关键帧
  }
  
 -- (void)reinitializeDisplayLayer
++- (AVSampleBufferDisplayLayer*)displayLayer {
++    return displayLayer;
++}
++
 +// Ensure the AVSampleBufferDisplayLayer is sized to preserve the aspect ratio
 +// of the video stream. We used to use AVLayerVideoGravityResizeAspect, but that
 +// respects the PAR encoded in the SPS which causes our computed video-relative
@@ -24883,7 +25246,25 @@ index 5c89e5a..3494fef 100644
  
      // Hide the layer until we get an IDR frame. This ensures we
      // can see the loading progress label as the stream is starting.
-@@ -90,6 +106,13 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
+@@ -75,6 +100,10 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
+         CFRelease(formatDesc);
+         formatDesc = nil;
+     }
++
++    if (oldLayer != nil && _displayLayerChangedHandler != nil) {
++        _displayLayerChangedHandler(displayLayer);
++    }
+ }
+ 
+ - (id)initWithView:(StreamView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio useFramePacing:(BOOL)useFramePacing
+@@ -85,11 +114,19 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
+     _callbacks = callbacks;
+     _streamAspectRatio = aspectRatio;
+     framePacing = useFramePacing;
+-    
++    _rendering = YES;
++
+     parameterSetBuffers = [[NSMutableArray alloc] init];
      
      [self reinitializeDisplayLayer];
      
@@ -24897,7 +25278,7 @@ index 5c89e5a..3494fef 100644
      return self;
  }
  
-@@ -97,6 +120,39 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
+@@ -97,6 +134,39 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
  {
      self->videoFormat = videoFormat;
      self->frameRate = frameRate;
@@ -24937,18 +25318,76 @@ index 5c89e5a..3494fef 100644
  }
  
  - (void)start
-@@ -119,6 +175,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
+@@ -115,14 +185,56 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
+ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
+ 
+ - (void)displayLinkCallback:(CADisplayLink *)sender
++{
++    [self pollFramesWithPacing:framePacing];
++}
++
++- (void)backgroundTimerFired:(NSTimer*)timer
++{
++    [self pollFramesWithPacing:NO];
++}
++
++- (void)setBackground:(BOOL)background rendering:(BOOL)rendering
++{
++    BOOL render = !background || rendering;
++    if (render && !_rendering) {
++        // 后台丢过帧：解码器缺了参考帧，要一个新的关键帧，到之前不显示
++        Log(LOG_I, @"Video shown again, requesting a key frame");
++        _waitingForIdr = YES;
++        LiRequestIdrFrame();
++    }
++    _rendering = render;
++
++    if (background && _backgroundTimer == nil) {
++        // 最多 60 次 / 秒，够画中画用
++        double interval = 1.0 / MIN(MAX(frameRate, 30), 60);
++        _backgroundTimer = [NSTimer timerWithTimeInterval:interval target:self selector:@selector(backgroundTimerFired:) userInfo:nil repeats:YES];
++        [[NSRunLoop mainRunLoop] addTimer:_backgroundTimer forMode:NSRunLoopCommonModes];
++    } else if (!background && _backgroundTimer != nil) {
++        [_backgroundTimer invalidate];
++        _backgroundTimer = nil;
++    }
++}
++
++- (void)pollFramesWithPacing:(BOOL)pace
+ {
      VIDEO_FRAME_HANDLE handle;
      PDECODE_UNIT du;
-     
+-    
++
 +    // 视频格式还没设置（新连接正在建立）时先不取帧
 +    if (videoFormat == 0) {
 +        return;
 +    }
      while (LiPollNextVideoFrame(&handle, &du)) {
++        if (!_rendering || (_waitingForIdr && du->frameType != FRAME_TYPE_IDR)) {
++            // 不显示（后台）或者还在等关键帧：取出来丢掉
++            LiCompleteVideoFrame(handle, DR_OK);
++            continue;
++        }
++        _waitingForIdr = NO;
          LiCompleteVideoFrame(handle, DrSubmitDecodeUnit(du));
-         
-@@ -504,9 +564,15 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
+-        
+-        if (framePacing) {
++
++        if (pace) {
+             // Calculate the actual display refresh rate
+             double displayRefreshRate = 1 / (_displayLink.targetTimestamp - _displayLink.timestamp);
+             
+@@ -143,6 +255,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
+ - (void)stop
+ {
+     [_displayLink invalidate];
++    [_backgroundTimer invalidate];
++    _backgroundTimer = nil;
+ }
+ 
+ #define NALU_START_PREFIX_SIZE 3
+@@ -504,9 +618,15 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
              formatDesc = [self createAV1FormatDescriptionForIDRFrame:fullFrameData];
          }
          else {
@@ -26806,10 +27245,10 @@ index bf64803..52703f0 100755
  
  - (void)loadView
 diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/ViewControllers/StreamFrameViewController.m
-index a4c8f34..a4e546c 100644
+index a4c8f34..f8b9b06 100644
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
-@@ -30,6 +30,270 @@
+@@ -30,6 +30,271 @@
  - (id)initWithRefreshRate:(float)arg1 videoDynamicRange:(int)arg2;
  @end
  
@@ -26832,6 +27271,7 @@ index a4c8f34..a4e546c 100644
 +#import "RDAddressPicker.h"
 +#import "RDNetworkMonitor.h"
 +#import "RDMultiFingerGesture.h"
++#import "RDPictureInPicture.h"
 +#import "TemporarySettings.h"
 +#import <AVFoundation/AVFoundation.h>
 +#import <CoreImage/CoreImage.h>
@@ -27073,14 +27513,14 @@ index a4c8f34..a4e546c 100644
 +#endif
 +
 +#if !TARGET_OS_TV
-+@interface StreamFrameViewController () <RDToolPanelDelegate, RDDockViewDelegate, RDMultiFingerGestureDelegate>
++@interface StreamFrameViewController () <RDToolPanelDelegate, RDDockViewDelegate, RDMultiFingerGestureDelegate, RDPictureInPictureDelegate>
 +@end
 +#endif
 +
  @implementation StreamFrameViewController {
      ControllerSupport *_controllerSupport;
      StreamManager *_streamMan;
-@@ -50,15 +314,73 @@
+@@ -50,15 +315,78 @@
      
  #if !TARGET_OS_TV
      UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
@@ -27124,6 +27564,11 @@ index a4c8f34..a4e546c 100644
 +    RDAppSwitcherView *_appSwitcher;
 +    CGRect _focusRect;           // 电脑上输入位置（按画面比例 0~1），不知道时为 CGRectNull
 +    NSUInteger _focusRequestId;
++
++    // 远程桌面：后台保持连接、画中画
++    RDPictureInPicture *_pip;
++    NSTimer *_keepAliveTimer;    // 后台保持连接的时限，到了才断开
++    BOOL _inBackground;
  #endif
  }
  
@@ -27155,7 +27600,7 @@ index a4c8f34..a4e546c 100644
  #endif
  }
  
-@@ -87,7 +409,7 @@
+@@ -87,7 +415,7 @@
      
      _stageLabel = [[UILabel alloc] init];
      [_stageLabel setUserInteractionEnabled:NO];
@@ -27164,7 +27609,7 @@ index a4c8f34..a4e546c 100644
      [_stageLabel sizeToFit];
      _stageLabel.textAlignment = NSTextAlignmentCenter;
      _stageLabel.textColor = [UIColor whiteColor];
-@@ -107,7 +429,8 @@
+@@ -107,7 +435,8 @@
      _controllerSupport = [[ControllerSupport alloc] initWithConfig:self.streamConfig delegate:self];
      _inactivityTimer = nil;
      
@@ -27174,61 +27619,73 @@ index a4c8f34..a4e546c 100644
      [_streamView setupStreamView:_controllerSupport interactionDelegate:self config:self.streamConfig];
      
  #if TARGET_OS_TV
-@@ -129,12 +452,7 @@
-     [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
+@@ -115,101 +444,1065 @@
+         _menuTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPauseButtonPressed:)];
+         _menuTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypeMenu)];
  
- #else
--    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped)];
--    _exitSwipeRecognizer.edges = UIRectEdgeLeft;
--    _exitSwipeRecognizer.delaysTouchesBegan = NO;
--    _exitSwipeRecognizer.delaysTouchesEnded = NO;
--    
--    [self.view addGestureRecognizer:_exitSwipeRecognizer];
+-        _playPauseTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPlayPauseButtonPressed:)];
+-        _playPauseTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypePlayPause)];
+-        
+-        _menuDoubleTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPauseButtonDoublePressed:)];
+-        _menuDoubleTapGestureRecognizer.numberOfTapsRequired = 2;
+-        [_menuTapGestureRecognizer requireGestureRecognizerToFail:_menuDoubleTapGestureRecognizer];
+-        _menuDoubleTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypeMenu)];
++        _playPauseTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPlayPauseButtonPressed:)];
++        _playPauseTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypePlayPause)];
++        
++        _menuDoubleTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPauseButtonDoublePressed:)];
++        _menuDoubleTapGestureRecognizer.numberOfTapsRequired = 2;
++        [_menuTapGestureRecognizer requireGestureRecognizerToFail:_menuDoubleTapGestureRecognizer];
++        _menuDoubleTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypeMenu)];
++    }
++    
++    [self.view addGestureRecognizer:_menuTapGestureRecognizer];
++    [self.view addGestureRecognizer:_menuDoubleTapGestureRecognizer];
++    [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
++
++#else
 +    // 远程桌面：不再用“从左边缘滑动”断开（操作时容易误触），断开放在工具面板里并需要确认
- #endif
-     
-     _tipLabel = [[UILabel alloc] init];
-@@ -143,7 +461,7 @@
- #if TARGET_OS_TV
-     [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
- #else
--    [_tipLabel setText:@"Tip: Swipe from the left edge to disconnect from your PC"];
++#endif
++    
++    _tipLabel = [[UILabel alloc] init];
++    [_tipLabel setUserInteractionEnabled:NO];
++    
++#if TARGET_OS_TV
++    [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
++#else
 +    [_tipLabel setText:@"提示：点悬浮球打开工具，三指轻点呼出键盘"];
- #endif
-     
-     [_tipLabel sizeToFit];
-@@ -151,11 +469,15 @@
-     _tipLabel.textAlignment = NSTextAlignmentCenter;
-     _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
-     
++#endif
++    
++    [_tipLabel sizeToFit];
++    _tipLabel.textColor = [UIColor whiteColor];
++    _tipLabel.textAlignment = NSTextAlignmentCenter;
++    _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
++    
 +    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"RDDemo"]) {
 +        [self startDemo];
 +    } else {
-     _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
-                                             renderView:_streamView
-                                    connectionCallbacks:self];
-     NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
-     [opQueue addOperation:_streamMan];
++    _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
++                                            renderView:_streamView
++                                   connectionCallbacks:self];
++    NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
++    [opQueue addOperation:_streamMan];
 +    }
-     
-     [[NSNotificationCenter defaultCenter] addObserver:self
-                                              selector:@selector(applicationWillResignActive:)
-@@ -172,45 +494,1010 @@
-                                                  name: UIApplicationDidEnterBackgroundNotification
-                                                object: nil];
- 
--#if 0
--    // FIXME: This doesn't work reliably on iPad for some reason. Showing and hiding the keyboard
--    // several times in a row will not correctly restore the state of the UIScrollView.
--    [[NSNotificationCenter defaultCenter] addObserver: self
--                                             selector: @selector(keyboardWillShow:)
--                                                 name: UIKeyboardWillShowNotification
--                                               object: nil];
--    
--    [[NSNotificationCenter defaultCenter] addObserver: self
--                                             selector: @selector(keyboardWillHide:)
--                                                 name: UIKeyboardWillHideNotification
--                                               object: nil];
++    
++    [[NSNotificationCenter defaultCenter] addObserver:self
++                                             selector:@selector(applicationWillResignActive:)
++                                                 name:UIApplicationWillResignActiveNotification
++                                               object:nil];
++    
++    [[NSNotificationCenter defaultCenter] addObserver: self
++                                             selector: @selector(applicationDidBecomeActive:)
++                                                 name: UIApplicationDidBecomeActiveNotification
++                                               object: nil];
++    
++    [[NSNotificationCenter defaultCenter] addObserver: self
++                                             selector: @selector(applicationDidEnterBackground:)
++                                                 name: UIApplicationDidEnterBackgroundNotification
++                                               object: nil];
++
 +#if !TARGET_OS_TV
 +    // 远程桌面：键盘弹出时把画面上移，避免挡住正在输入的位置
 +    [[NSNotificationCenter defaultCenter] addObserver:self
@@ -27239,36 +27696,18 @@ index a4c8f34..a4e546c 100644
 +                                             selector:@selector(rdKeyboardDidHide:)
 +                                                 name:UIKeyboardDidHideNotification
 +                                               object:nil];
- #endif
--    
--    // Only enable scroll and zoom in absolute touch mode
--    if (_settings.absoluteTouchMode) {
--        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.frame];
++#endif
 +
 +    // 远程桌面：所有操作模式都可以双指捏合放大画面。没放大时双指滑动是滚轮，
 +    // 放大后（或键盘弹出时）双指拖动是移动查看区域。
 +    _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
 +    _scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
- #if !TARGET_OS_TV
--        [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
++#if !TARGET_OS_TV
 +    [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
 +    // 双指手势由触控处理自己判断（滚动 / 缩放 / 平移），系统自带的会抢走双指滚动
 +    _scrollView.panGestureRecognizer.enabled = NO;
 +    _scrollView.pinchGestureRecognizer.enabled = NO;
- #endif
--        [_scrollView setShowsHorizontalScrollIndicator:NO];
--        [_scrollView setShowsVerticalScrollIndicator:NO];
--        [_scrollView setDelegate:self];
--        [_scrollView setMaximumZoomScale:10.0f];
--        
--        // Add StreamView inside a UIScrollView for absolute mode
--        [_scrollView addSubview:_streamView];
--        [self.view addSubview:_scrollView];
--    }
--    else {
--        // Add StreamView directly in relative mode
--        [self.view addSubview:_streamView];
--    }
++#endif
 +    _scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
 +    [_scrollView setShowsHorizontalScrollIndicator:NO];
 +    [_scrollView setShowsVerticalScrollIndicator:NO];
@@ -27278,10 +27717,10 @@ index a4c8f34..a4e546c 100644
 +    _scrollView.bouncesZoom = YES;
 +    [_scrollView addSubview:_streamView];
 +    [self.view addSubview:_scrollView];
-     
-     [self.view addSubview:_stageLabel];
-     [self.view addSubview:_spinner];
-     [self.view addSubview:_tipLabel];
++    
++    [self.view addSubview:_stageLabel];
++    [self.view addSubview:_spinner];
++    [self.view addSubview:_tipLabel];
 +#if !TARGET_OS_TV
 +    // 远程桌面：用全屏的连接中页面代替原来的转圈和步骤文字
 +    _stageLabel.hidden = YES;
@@ -27356,8 +27795,8 @@ index a4c8f34..a4e546c 100644
 +        [self placeFloatingButton];
 +        _floatingButton.alpha = 0.7;
 +    }
- }
- 
++}
++
 +- (void)viewDidLayoutSubviews {
 +    [super viewDidLayoutSubviews];
 +    [self layoutDock];
@@ -28157,7 +28596,11 @@ index a4c8f34..a4e546c 100644
 +- (void)playTransitionPreview {
 +    if (_rotationMasked) {
 +        return;
-+    }
+     }
+-    
+-    [self.view addGestureRecognizer:_menuTapGestureRecognizer];
+-    [self.view addGestureRecognizer:_menuDoubleTapGestureRecognizer];
+-    [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
 +    [_rotationTransition cancel];
 +    RDRotationTransition* t = [[RDRotationTransition alloc] initWithStyle:[RDRotationTransition savedStyle] host:self.view above:_scrollView];
 +    t.windows = _dock.currentWindows;
@@ -28182,14 +28625,88 @@ index a4c8f34..a4e546c 100644
 +        }];
 +    });
 +}
-+
+ 
+-#else
+-    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped)];
+-    _exitSwipeRecognizer.edges = UIRectEdgeLeft;
+-    _exitSwipeRecognizer.delaysTouchesBegan = NO;
+-    _exitSwipeRecognizer.delaysTouchesEnded = NO;
+-    
+-    [self.view addGestureRecognizer:_exitSwipeRecognizer];
+-#endif
+-    
+-    _tipLabel = [[UILabel alloc] init];
+-    [_tipLabel setUserInteractionEnabled:NO];
+-    
+-#if TARGET_OS_TV
+-    [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
+-#else
+-    [_tipLabel setText:@"Tip: Swipe from the left edge to disconnect from your PC"];
+-#endif
+-    
+-    [_tipLabel sizeToFit];
+-    _tipLabel.textColor = [UIColor whiteColor];
+-    _tipLabel.textAlignment = NSTextAlignmentCenter;
+-    _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
+-    
+-    _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
+-                                            renderView:_streamView
+-                                   connectionCallbacks:self];
+-    NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
+-    [opQueue addOperation:_streamMan];
+-    
+-    [[NSNotificationCenter defaultCenter] addObserver:self
+-                                             selector:@selector(applicationWillResignActive:)
+-                                                 name:UIApplicationWillResignActiveNotification
+-                                               object:nil];
+-    
+-    [[NSNotificationCenter defaultCenter] addObserver: self
+-                                             selector: @selector(applicationDidBecomeActive:)
+-                                                 name: UIApplicationDidBecomeActiveNotification
+-                                               object: nil];
+-    
+-    [[NSNotificationCenter defaultCenter] addObserver: self
+-                                             selector: @selector(applicationDidEnterBackground:)
+-                                                 name: UIApplicationDidEnterBackgroundNotification
+-                                               object: nil];
 +#pragma mark - Dock 转向动画
-+
+ 
+-#if 0
+-    // FIXME: This doesn't work reliably on iPad for some reason. Showing and hiding the keyboard
+-    // several times in a row will not correctly restore the state of the UIScrollView.
+-    [[NSNotificationCenter defaultCenter] addObserver: self
+-                                             selector: @selector(keyboardWillShow:)
+-                                                 name: UIKeyboardWillShowNotification
+-                                               object: nil];
+-    
+-    [[NSNotificationCenter defaultCenter] addObserver: self
+-                                             selector: @selector(keyboardWillHide:)
+-                                                 name: UIKeyboardWillHideNotification
+-                                               object: nil];
+-#endif
+-    
+-    // Only enable scroll and zoom in absolute touch mode
+-    if (_settings.absoluteTouchMode) {
+-        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.frame];
+-#if !TARGET_OS_TV
+-        [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
+-#endif
+-        [_scrollView setShowsHorizontalScrollIndicator:NO];
+-        [_scrollView setShowsVerticalScrollIndicator:NO];
+-        [_scrollView setDelegate:self];
+-        [_scrollView setMaximumZoomScale:10.0f];
+-        
+-        // Add StreamView inside a UIScrollView for absolute mode
+-        [_scrollView addSubview:_streamView];
+-        [self.view addSubview:_scrollView];
 +// 转之前：Dock 往下滑并淡出
 +- (void)hideDockForRotation {
 +    if (_dock.hidden) {
 +        return;
-+    }
+     }
+-    else {
+-        // Add StreamView directly in relative mode
+-        [self.view addSubview:_streamView];
 +    [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseIn animations:^{
 +        self->_dock.alpha = 0;
 +        self->_dock.transform = CGAffineTransformMakeTranslation(0, 36);
@@ -28202,7 +28719,11 @@ index a4c8f34..a4e546c 100644
 +        _dock.alpha = 1;
 +        _dock.transform = CGAffineTransformIdentity;
 +        return;
-+    }
+     }
+-    
+-    [self.view addSubview:_stageLabel];
+-    [self.view addSubview:_spinner];
+-    [self.view addSubview:_tipLabel];
 +    [self layoutDock];
 +    _dock.transform = CGAffineTransformMakeTranslation(0, 48);
 +    [UIView animateWithDuration:0.55 delay:0.05 usingSpringWithDamping:0.78 initialSpringVelocity:0.4
@@ -28248,13 +28769,12 @@ index a4c8f34..a4e546c 100644
 +        [self->_streamView setNeedsLayout];
 +        [self endRotationMask];
 +    });
-+}
+ }
 +#endif
-+
+ 
  - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
      return _streamView;
- }
-@@ -254,10 +1541,28 @@
+@@ -254,10 +1547,28 @@
  #endif
  
  - (void)updateStatsOverlay {
@@ -28286,7 +28806,7 @@ index a4c8f34..a4e546c 100644
      });
  }
  
-@@ -306,6 +1611,24 @@
+@@ -306,6 +1617,29 @@
  }
  
  - (void) returnToMainFrame {
@@ -28303,6 +28823,11 @@ index a4c8f34..a4e546c 100644
 +    [_toolPanel removeFromSuperview];
 +    _streamConnected = NO;
 +    [_dock stopPolling];
++    [_keepAliveTimer invalidate];
++    _keepAliveTimer = nil;
++    [_pip stop];
++    _pip = nil;
++    [RDPictureInPicture setKeepAliveAudioPlaying:NO];
 +    if (_pendingResize) {
 +        dispatch_block_cancel(_pendingResize);
 +        _pendingResize = nil;
@@ -28311,25 +28836,36 @@ index a4c8f34..a4e546c 100644
      // Reset display mode back to default
      [self updatePreferredDisplayMode:NO];
      
-@@ -322,6 +1645,7 @@
+@@ -322,6 +1656,11 @@
      }
      
  #if !TARGET_OS_TV
 +    [_dock stopPolling];
++    // 远程桌面：开着“后台保持连接”或正在画中画时，不因为拉下控制中心之类的停留而断开
++    if (RDPictureInPicture.backgroundKeepMinutes != 0 || _pip.active) {
++        return;
++    }
      // Terminate the stream if the app is inactive for 60 seconds
      Log(LOG_I, @"Starting inactivity termination timer");
      _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:60
-@@ -347,18 +1671,32 @@
+@@ -347,18 +1686,154 @@
          [_inactivityTimer invalidate];
          _inactivityTimer = nil;
      }
 +#if !TARGET_OS_TV
++    _inBackground = NO;
++    [_keepAliveTimer invalidate];
++    _keepAliveTimer = nil;
 +    if (_suspendedForBackground) {
 +        // 从后台回来：自动续上（电脑那边的会话还在）
 +        _suspendedForBackground = NO;
 +        Log(LOG_I, @"Back in foreground: resuming stream");
 +        [self retryConnection];
 +    } else if (_streamConnected) {
++        // 后台一直连着：画中画收回到全屏，要一个关键帧，马上就有画面
++        [RDPictureInPicture setKeepAliveAudioPlaying:NO];
++        [_pip stop];
++        [[_streamMan renderer] setBackground:NO rendering:YES];
 +        [_dock startPolling];
 +        [self pushClipboardToPC];
 +    }
@@ -28346,17 +28882,132 @@ index a4c8f34..a4e546c 100644
      }
 -    
 -    [self returnToMainFrame];
-+    // 远程桌面：不回主页，暂停连接；回到 App 时自动续上
++    // 远程桌面：不回主页。按设置在后台保持连接（或画中画），否则暂停连接、回到 App 时自动续上
 +    if (self.navigationController.topViewController == self) {
-+        [self suspendForBackground];
++        _inBackground = YES;
++        if (_streamConnected && (_pip.active || [self backgroundKeepSeconds] != 0)) {
++            [self keepStreamInBackground];
++        } else {
++            [self suspendForBackground];
++        }
 +    } else {
 +        Log(LOG_I, @"Terminating stream immediately for backgrounding");
 +        [self returnToMainFrame];
 +    }
++}
++
++#pragma mark - 后台保持连接、画中画
++
++// 切到后台后保持连接多少秒：0 = 马上暂停；-1 = 一直保持
++- (NSTimeInterval)backgroundKeepSeconds {
++    NSInteger minutes = RDPictureInPicture.backgroundKeepMinutes;
++    if (minutes < 0) {
++        return -1;
++    }
++    if (minutes > 0) {
++        return minutes * 60.0;
++    }
++    // 设成“不保持”但开着“回桌面时画中画”：留几秒给画中画启动，没启动再断开
++    if (_pip != nil && RDPictureInPicture.autoStartEnabled) {
++        return 4;
++    }
++    return 0;
++}
++
++- (void)keepStreamInBackground {
++    Log(LOG_I, @"Background: keeping stream connected%@", _pip.active ? @" (picture in picture)" : @"");
++    [_dock stopPolling];
++    // App 在后台要“正在播放声音”才不被冻结（声音设成在电脑上播放时手机这边没有声音）
++    [RDPictureInPicture setKeepAliveAudioPlaying:YES];
++    // 画中画显示时照常解码；否则只收不解码，省电
++    [[_streamMan renderer] setBackground:YES rendering:_pip.active];
++    [self scheduleKeepAliveTimer];
++}
++
++- (void)scheduleKeepAliveTimer {
++    [_keepAliveTimer invalidate];
++    _keepAliveTimer = nil;
++    if (_pip.active) {
++        return;   // 画中画显示期间一直保持
++    }
++    NSTimeInterval keep = [self backgroundKeepSeconds];
++    if (keep < 0) {
++        return;
++    }
++    if (keep == 0) {
++        [self suspendForBackground];
++        return;
++    }
++    _keepAliveTimer = [NSTimer scheduledTimerWithTimeInterval:keep target:self selector:@selector(keepAliveExpired:) userInfo:nil repeats:NO];
++}
++
++- (void)keepAliveExpired:(NSTimer*)timer {
++    _keepAliveTimer = nil;
++    if (!_inBackground || _pip.active) {
++        return;
++    }
++    Log(LOG_I, @"Background keep-alive time is up, pausing the stream");
++    [self suspendForBackground];
++}
++
++// 每次新连接都把画面图层交给画中画（重连会换一个新图层）
++- (void)attachPictureInPicture {
++    if (![RDPictureInPicture isSupported]) {
++        return;
++    }
++    VideoDecoderRenderer* renderer = [_streamMan renderer];
++    if (renderer == nil) {
++        return;
++    }
++    if (_pip == nil) {
++        _pip = [[RDPictureInPicture alloc] initWithDelegate:self];
++    }
++    [_pip attachLayer:renderer.displayLayer];
++    __weak RDPictureInPicture* weakPip = _pip;
++    renderer.displayLayerChangedHandler = ^(AVSampleBufferDisplayLayer* layer) {
++        [weakPip attachLayer:layer];
++    };
++}
++
++- (void)pictureInPictureWillStart:(RDPictureInPicture*)pip {
++    [_keepAliveTimer invalidate];
++    _keepAliveTimer = nil;
++    // 小窗里要有画面：后台也照常解码
++    [[_streamMan renderer] setBackground:_inBackground rendering:YES];
++}
++
++- (void)pictureInPictureDidStop:(RDPictureInPicture*)pip {
++    if (_inBackground && _streamConnected) {
++        // 关掉了小窗、人还在别的 App 里：按“后台保持连接”的设置处理
++        [[_streamMan renderer] setBackground:YES rendering:NO];
++        [self scheduleKeepAliveTimer];
++    }
++}
++
++- (void)pictureInPicture:(RDPictureInPicture*)pip failedToStartWithError:(NSError*)error {
++    if (!_inBackground) {
++        [RDToast showIn:self.view text:@"画中画暂时打不开，稍后再试" symbol:@"pip.exit"];
++    }
++}
++
++- (void)toolPanelDidTapPictureInPicture:(RDToolPanel*)panel {
++    [panel dismiss];
++    if (![RDPictureInPicture isSupported]) {
++        [RDToast showIn:self.view text:@"这台手机不支持画中画" symbol:@"pip.exit"];
++        return;
++    }
++    if (_pip == nil) {
++        [self attachPictureInPicture];
++    }
++    if ([_pip start]) {
++        [RDToast showIn:self.view text:@"已变成小窗。回到主屏幕就能用别的 App，点小窗回来" symbol:@"pip.enter"];
++    } else {
++        [RDToast showIn:self.view text:@"画面还没准备好，稍后再试" symbol:@"pip.exit"];
++    }
  }
  
  - (void)edgeSwiped {
-@@ -370,6 +1708,19 @@
+@@ -370,6 +1845,19 @@
  - (void) connectionStarted {
      Log(LOG_I, @"Connection started");
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -28376,7 +29027,7 @@ index a4c8f34..a4e546c 100644
          // Leave the spinner spinning until it's obscured by
          // the first frame of video.
          self->_stageLabel.hidden = YES;
-@@ -378,19 +1729,57 @@
+@@ -378,19 +1866,67 @@
          [self->_streamView showOnScreenControls];
          
          [self->_controllerSupport connectionEstablished];
@@ -28405,6 +29056,10 @@ index a4c8f34..a4e546c 100644
 +            [self startStatsBadge];
          }
 +        [self startClipboardSync];
++#if !TARGET_OS_TV
++        // 画中画 / 后台保持连接：把这次连接的画面图层交给画中画
++        [self attachPictureInPicture];
++#endif
      });
  }
  
@@ -28414,6 +29069,12 @@ index a4c8f34..a4e546c 100644
 +    if (errorCode != ML_ERROR_GRACEFUL_TERMINATION) {
 +        dispatch_async(dispatch_get_main_queue(), ^{
 +            if (self->_suspendedForBackground || self.navigationController.topViewController != self) {
++                return;
++            }
++            // 后台保持连接期间断了（又没在画中画）：不在后台反复重连，等回到 App 再续上
++            if (self->_inBackground && !self->_pip.active) {
++                Log(LOG_I, @"Connection lost while in background; will reconnect when back");
++                [self suspendForBackground];
 +                return;
 +            }
 +            if (self->_streamConnected || self->_reconnectUntil > 0) {
@@ -28440,7 +29101,7 @@ index a4c8f34..a4e546c 100644
      
      unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
      unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
-@@ -403,8 +1792,8 @@
+@@ -403,8 +1939,8 @@
          NSString* message;
          
          if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
@@ -28451,7 +29112,7 @@ index a4c8f34..a4e546c 100644
          }
          else {
              switch (errorCode) {
-@@ -413,29 +1802,24 @@
+@@ -413,29 +1949,24 @@
                      return;
                      
                  case ML_ERROR_NO_VIDEO_TRAFFIC:
@@ -28489,7 +29150,7 @@ index a4c8f34..a4e546c 100644
                      break;
                      
                  default:
-@@ -450,21 +1834,14 @@
+@@ -450,21 +1981,14 @@
                          errorString = [NSString stringWithFormat:@"%d", errorCode];
                      }
                      
@@ -28514,7 +29175,7 @@ index a4c8f34..a4e546c 100644
      });
  
      [_streamMan stopStream];
-@@ -472,8 +1849,10 @@
+@@ -472,8 +1996,10 @@
  
  - (void) stageStarting:(const char*)stageName {
      Log(LOG_I, @"Starting %s", stageName);
@@ -28526,7 +29187,7 @@ index a4c8f34..a4e546c 100644
          NSString* titleCase = [[[lowerCase substringToIndex:1] uppercaseString] stringByAppendingString:[lowerCase substringFromIndex:1]];
          [self->_stageLabel setText:titleCase];
          [self->_stageLabel sizeToFit];
-@@ -484,33 +1863,338 @@
+@@ -484,33 +2010,342 @@
  - (void) stageComplete:(const char*)stageName {
  }
  
@@ -28564,7 +29225,11 @@ index a4c8f34..a4e546c 100644
 +    Log(LOG_I, @"Suspending stream for background");
 +    _suspendedForBackground = YES;
 +    _reconnectUntil = 0;
++    [_keepAliveTimer invalidate];
++    _keepAliveTimer = nil;
 +    [_streamMan stopStream];
++    // 连接停了，不用再让 App 在后台活着（省电）
++    [RDPictureInPicture setKeepAliveAudioPlaying:NO];
 +    [self coverWithConnectingText:@"正在恢复连接…"];
 +}
 +
@@ -28879,7 +29544,7 @@ index a4c8f34..a4e546c 100644
      });
      
      [_streamMan stopStream];
-@@ -520,17 +2204,20 @@
+@@ -520,17 +2355,20 @@
      Log(LOG_I, @"Launch failed: %@", message);
      
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -28908,7 +29573,7 @@ index a4c8f34..a4e546c 100644
      });
  }
  
-@@ -574,10 +2261,10 @@
+@@ -574,10 +2412,10 @@
                  
              case CONN_STATUS_POOR:
                  if (self->_streamConfig.bitRate > 5000) {
@@ -28934,13 +29599,14 @@ index 0dbc0e3..a566164 100644
          return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
      }
 diff --git a/Moonlight.xcodeproj/project.pbxproj b/Moonlight.xcodeproj/project.pbxproj
-index e686ec1..567d5dd 100644
+index e686ec1..06609ca 100644
 --- a/Moonlight.xcodeproj/project.pbxproj
 +++ b/Moonlight.xcodeproj/project.pbxproj
-@@ -7,6 +7,35 @@
+@@ -7,6 +7,36 @@
  	objects = {
  
  /* Begin PBXBuildFile section */
++		BFDDD0967AEE93A96999CE76 /* RDPictureInPicture.m in Sources */ = {isa = PBXBuildFile; fileRef = EBCF61D0C4986E8465E22157 /* RDPictureInPicture.m */; };
 +		00F9A5BB3956A8DC055EAC6A /* RDScannerViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = 0DFBD66432D39D5600573525 /* RDScannerViewController.m */; };
 +		8C576C1987C153F5E64E69B6 /* RDAppSwitcherView.m in Sources */ = {isa = PBXBuildFile; fileRef = B890DDCB62462069AA5A3F68 /* RDAppSwitcherView.m */; };
 +		97DB91D0FF76F19CD1893DFA /* RDMultiFingerGesture.m in Sources */ = {isa = PBXBuildFile; fileRef = 6B6537BC554EE2BBB23ADC56 /* RDMultiFingerGesture.m */; };
@@ -28973,10 +29639,12 @@ index e686ec1..567d5dd 100644
  		693B3A9B218638CD00982F7B /* Settings.bundle in Resources */ = {isa = PBXBuildFile; fileRef = 693B3A9A218638CD00982F7B /* Settings.bundle */; };
  		98181BE92791277400E43572 /* libSDL2.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 98181BE82791275D00E43572 /* libSDL2.a */; };
  		98181BEB2791278F00E43572 /* libSDL2.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 98181BEA2791278300E43572 /* libSDL2.a */; };
-@@ -170,6 +199,64 @@
+@@ -170,6 +200,66 @@
  /* End PBXContainerItemProxy section */
  
  /* Begin PBXFileReference section */
++		EBCF61D0C4986E8465E22157 /* RDPictureInPicture.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = RDPictureInPicture.m; sourceTree = "<group>"; };
++		499BBCC8A43D3B18A6D157A2 /* RDPictureInPicture.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = RDPictureInPicture.h; sourceTree = "<group>"; };
 +		0DFBD66432D39D5600573525 /* RDScannerViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = RDScannerViewController.m; sourceTree = "<group>"; };
 +		A47806C6EF03B23D211E6A38 /* RDScannerViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = RDScannerViewController.h; sourceTree = "<group>"; };
 +		B890DDCB62462069AA5A3F68 /* RDAppSwitcherView.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = RDAppSwitcherView.m; sourceTree = "<group>"; };
@@ -29038,13 +29706,15 @@ index e686ec1..567d5dd 100644
  		566E9D2B2770B23A00EF7BFE /* Moonlight v1.7.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.7.xcdatamodel"; sourceTree = "<group>"; };
  		693B3A9A218638CD00982F7B /* Settings.bundle */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.plug-in"; path = Settings.bundle; sourceTree = "<group>"; };
  		9803CCAB254F9EAF00EE185E /* ConnectionCallbacks.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ConnectionCallbacks.h; sourceTree = "<group>"; };
-@@ -365,6 +452,71 @@
+@@ -365,6 +455,73 @@
  /* End PBXFrameworksBuildPhase section */
  
  /* Begin PBXGroup section */
 +		AD5B1E87078BB74CB71C1986 /* RemoteDesk */ = {
 +			isa = PBXGroup;
 +			children = (
++				EBCF61D0C4986E8465E22157 /* RDPictureInPicture.m */,
++				499BBCC8A43D3B18A6D157A2 /* RDPictureInPicture.h */,
 +				0DFBD66432D39D5600573525 /* RDScannerViewController.m */,
 +				A47806C6EF03B23D211E6A38 /* RDScannerViewController.h */,
 +				B890DDCB62462069AA5A3F68 /* RDAppSwitcherView.m */,
@@ -29110,7 +29780,7 @@ index e686ec1..567d5dd 100644
  		9896219423D15C2900211983 /* X1Kit */ = {
  			isa = PBXGroup;
  			children = (
-@@ -445,6 +597,7 @@
+@@ -445,6 +602,7 @@
  		FB290CF919B2C406004C83CF /* Moonlight */ = {
  			isa = PBXGroup;
  			children = (
@@ -29118,10 +29788,11 @@ index e686ec1..567d5dd 100644
  				D4746EEA1CBC740C006FB401 /* Moonlight-Bridging-Header.h */,
  				FB89460419F646E200339C8A /* Crypto */,
  				FB89460919F646E200339C8A /* Input */,
-@@ -885,6 +1038,35 @@
+@@ -885,6 +1043,36 @@
  			isa = PBXSourcesBuildPhase;
  			buildActionMask = 2147483647;
  			files = (
++				BFDDD0967AEE93A96999CE76 /* RDPictureInPicture.m in Sources */,
 +				00F9A5BB3956A8DC055EAC6A /* RDScannerViewController.m in Sources */,
 +				8C576C1987C153F5E64E69B6 /* RDAppSwitcherView.m in Sources */,
 +				97DB91D0FF76F19CD1893DFA /* RDMultiFingerGesture.m in Sources */,
@@ -29154,39 +29825,39 @@ index e686ec1..567d5dd 100644
  				FB290D0719B2C406004C83CF /* Limelight.xcdatamodeld in Sources */,
  				9819CC22254F180F008A7C8E /* AbsoluteTouchHandler.m in Sources */,
  				9819CC14254F107A008A7C8E /* RelativeTouchHandler.m in Sources */,
-@@ -1013,7 +1195,7 @@
+@@ -1013,7 +1201,7 @@
  					"$(PROJECT_DIR)/libs/SDL2/lib/tvOS-Sim",
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/tvOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.1;
++				MARKETING_VERSION = 1.0.2;
  				MTL_ENABLE_DEBUG_INFO = YES;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
-@@ -1069,7 +1251,7 @@
+@@ -1069,7 +1257,7 @@
  					"$(PROJECT_DIR)/libs/SDL2/lib/tvOS-Sim",
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/tvOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.1;
++				MARKETING_VERSION = 1.0.2;
  				MTL_ENABLE_DEBUG_INFO = NO;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
-@@ -1235,7 +1417,7 @@
+@@ -1235,7 +1423,7 @@
  					"$(PROJECT_DIR)/libs/SDL2/lib/iOS-Sim",
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.1;
++				MARKETING_VERSION = 1.0.2;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
  				PROVISIONING_PROFILE = "";
-@@ -1285,7 +1467,7 @@
+@@ -1285,7 +1473,7 @@
  					"$(PROJECT_DIR)/libs/SDL2/lib/iOS-Sim",
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.1;
++				MARKETING_VERSION = 1.0.2;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
  				PROVISIONING_PROFILE = "";
