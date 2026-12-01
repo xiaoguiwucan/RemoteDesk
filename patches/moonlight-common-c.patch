@@ -1,8 +1,51 @@
 diff --git a/src/ControlStream.c b/src/ControlStream.c
-index 2b5182e..59a7ca1 100644
+index 2b5182e..bb2d91a 100644
 --- a/src/ControlStream.c
 +++ b/src/ControlStream.c
-@@ -1724,6 +1724,36 @@ bool isControlDataInTransit(void) {
+@@ -89,6 +89,18 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
+ 
+ static SOCKET ctlSock = INVALID_SOCKET;
+ static ENetHost* client;
++
++extern uint64_t RdUdpRxBytes, RdEnetRxBytes, RdEnetTxBytes;
++void rdSampleEnetTraffic(ENetHost* host);
++
++void LiGetTrafficCounters(uint64_t* rxBytes, uint64_t* txBytes) {
++    if (rxBytes != NULL) {
++        *rxBytes = __atomic_load_n(&RdUdpRxBytes, __ATOMIC_RELAXED) + __atomic_load_n(&RdEnetRxBytes, __ATOMIC_RELAXED);
++    }
++    if (txBytes != NULL) {
++        *txBytes = __atomic_load_n(&RdEnetTxBytes, __ATOMIC_RELAXED);
++    }
++}
+ static ENetPeer* peer;
+ static PLT_MUTEX enetMutex;
+ static bool usePeriodicPing;
+@@ -773,6 +785,7 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
+     // If there is no more data coming soon, send the packet now
+     if (!moreData && packetQueued) {
+         err = enet_host_service(client, NULL, 0);
++        rdSampleEnetTraffic(client);
+ 
+         // Wait until the packet is actually sent to provide backpressure on senders
+         if (flags & ENET_PACKET_FLAG_RELIABLE) {
+@@ -790,6 +803,7 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
+ 
+                 // Try to send the packet again
+                 err = enet_host_service(client, NULL, 0);
++                rdSampleEnetTraffic(client);
+             }
+ 
+             if (err >= 0 && peer->state == ENET_PEER_STATE_CONNECTED && !packetFreed && !isPacketSentWaitingForAck(enetPacket)) {
+@@ -1706,6 +1720,7 @@ void flushInputOnControlStream(void) {
+     if (AppVersionQuad[0] >= 5) {
+         PltLockMutex(&enetMutex);
+         enet_host_flush(client);
++        rdSampleEnetTraffic(client);
+         PltUnlockMutex(&enetMutex);
+     }
+ }
+@@ -1724,6 +1739,36 @@ bool isControlDataInTransit(void) {
      return ret;
  }
  
@@ -40,10 +83,10 @@ index 2b5182e..59a7ca1 100644
      bool ret = false;
  
 diff --git a/src/Limelight.h b/src/Limelight.h
-index 22bee46..88e4c58 100644
+index 22bee46..8f2cdc0 100644
 --- a/src/Limelight.h
 +++ b/src/Limelight.h
-@@ -569,6 +569,15 @@ const char* LiGetStageName(int stage);
+@@ -569,6 +569,21 @@ const char* LiGetStageName(int stage);
  // This function may only be called between LiStartConnection() and LiStopConnection().
  bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance);
  
@@ -56,6 +99,81 @@ index 22bee46..88e4c58 100644
 +// At most 4000 bytes per call. Returns 0 on success.
 +int LiSendPasteText(const char* utf8, unsigned int length);
 +
++// iPhone remote extension: bytes received / sent so far on the stream's sockets: every UDP datagram of the video
++// and audio streams (with 28 bytes of IPv4 + UDP header each), plus the ENet control channel of the current
++// connection. The UDP part only grows for the life of the process; the control part restarts with each
++// connection, so callers should take differences and ignore negative ones.
++void LiGetTrafficCounters(uint64_t* rxBytes, uint64_t* txBytes);
++
  // This function queues a relative mouse move event to be sent to the remote server.
  int LiSendMouseMoveEvent(short deltaX, short deltaY);
+ 
+diff --git a/src/Misc.c b/src/Misc.c
+index e3cd6b0..826401e 100644
+--- a/src/Misc.c
++++ b/src/Misc.c
+@@ -36,8 +36,39 @@ static int serviceEnetHostInternal(ENetHost* client, ENetEvent* event, enet_uint
+     return ret;
+ }
+ 
++// Traffic meter (see LiGetTrafficCounters): ENet hosts count their own bytes and datagrams; we add up the
++// increases (plus 28 bytes of IPv4 + UDP header per datagram) each time a host is serviced on its own thread.
++uint64_t RdEnetRxBytes, RdEnetTxBytes;
++static ENetHost* rdLastHost;
++static enet_uint32 rdLastRx, rdLastTx, rdLastRxPkts, rdLastTxPkts;
++
++void rdSampleEnetTraffic(ENetHost* host) {
++    if (host == NULL) {
++        return;
++    }
++    if (host != rdLastHost) {
++        // A new host (RTSP or control) starts counting from zero
++        rdLastHost = host;
++        rdLastRx = rdLastTx = rdLastRxPkts = rdLastTxPkts = 0;
++    }
++    enet_uint32 rx = host->totalReceivedData, tx = host->totalSentData;
++    enet_uint32 rxp = host->totalReceivedPackets, txp = host->totalSentPackets;
++    if (rx >= rdLastRx && rxp >= rdLastRxPkts) {
++        __atomic_fetch_add(&RdEnetRxBytes, (uint64_t)(rx - rdLastRx) + 28ull * (rxp - rdLastRxPkts), __ATOMIC_RELAXED);
++    }
++    if (tx >= rdLastTx && txp >= rdLastTxPkts) {
++        __atomic_fetch_add(&RdEnetTxBytes, (uint64_t)(tx - rdLastTx) + 28ull * (txp - rdLastTxPkts), __ATOMIC_RELAXED);
++    }
++    rdLastRx = rx;
++    rdLastTx = tx;
++    rdLastRxPkts = rxp;
++    rdLastTxPkts = txp;
++}
++
+ int serviceEnetHost(ENetHost* client, ENetEvent* event, enet_uint32 timeoutMs) {
+-    return serviceEnetHostInternal(client, event, timeoutMs, false);
++    int err = serviceEnetHostInternal(client, event, timeoutMs, false);
++    rdSampleEnetTraffic(client);
++    return err;
+ }
+ 
+ // This function performs a graceful disconnect, including lingering until outbound
+diff --git a/src/PlatformSockets.c b/src/PlatformSockets.c
+index cec96f3..f56d0bc 100644
+--- a/src/PlatformSockets.c
++++ b/src/PlatformSockets.c
+@@ -179,6 +179,9 @@ bool isSocketReadable(SOCKET s) {
+     return true;
+ }
+ 
++// Traffic meter (see LiGetTrafficCounters): bytes of every UDP datagram received, header included
++uint64_t RdUdpRxBytes;
++
+ int recvUdpSocket(SOCKET s, char* buffer, int size, bool useSelect) {
+     int err;
+ 
+@@ -228,6 +231,9 @@ int recvUdpSocket(SOCKET s, char* buffer, int size, bool useSelect) {
+     } while (err < 0 && LastSocketError() == ECONNREFUSED);
+ #endif
+ 
++    if (err > 0) {
++        __atomic_fetch_add(&RdUdpRxBytes, (uint64_t)err + 28, __ATOMIC_RELAXED);
++    }
+     return err;
+ }
  

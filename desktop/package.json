@@ -1,7 +1,7 @@
 {
   "name": "remotedesk-desktop",
   "productName": "远程桌面电脑端",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "远程桌面电脑端：状态、配对、设备、文件互传、设置与日志",
   "main": "src/main.js",
   "private": true,

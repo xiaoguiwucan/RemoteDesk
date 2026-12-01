@@ -106,7 +106,7 @@ index 1617b7c..1ff139d 100644
  
  }  // namespace mail
 diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
-index ef5f6fe..0e2a1ce 100644
+index ef5f6fe..656e8f7 100644
 --- a/src/nvhttp.cpp
 +++ b/src/nvhttp.cpp
 @@ -6,8 +6,14 @@
@@ -225,7 +225,7 @@ index ef5f6fe..0e2a1ce 100644
        proc::proc.terminate();
      }
  
-@@ -1628,6 +1676,748 @@ namespace nvhttp {
+@@ -1628,6 +1676,825 @@ namespace nvhttp {
      return;
    }
  
@@ -481,6 +481,46 @@ index ef5f6fe..0e2a1ce 100644
 +    write_json(response, result);
 +  }
 +
++  /**
++   * Runs one of the helper's UI Automation queries about the phone's screen and returns its JSON object.
++   *   GET /actions/targets   — clickable controls of the foreground window (the phone snaps taps onto them)
++   *   GET /actions/menu      — items of the popup menu that is open (shown as a native menu on the phone)
++   *   GET /actions/selection — the selected text and where it is (the phone shows Copy / Paste next to it)
++   * Anything that goes wrong answers {"none":true}.
++   */
++  void uiQuery(resp_https_t &response, req_https_t &request, const std::string &cmd, std::string_view what) {
++    print_req<SunshineHTTPS>(request);
++
++    if (!verify_streaming_client(response, request, PERM::window_ctrl, what)) {
++      return;
++    }
++    if (proc::proc.display_name.empty() || !valid_target(proc::proc.display_name)) {
++      write_json(response, R"({"none":true})");
++      return;
++    }
++    std::string result;
++    if (!run_helper(cmd + " \"" + proc::proc.display_name + "\"", result) || result.empty() || result[0] != '{') {
++      write_json(response, R"({"none":true})");
++      return;
++    }
++    while (!result.empty() && (result.back() == '\n' || result.back() == '\r')) {
++      result.pop_back();
++    }
++    write_json(response, result);
++  }
++
++  void uiTargets(resp_https_t response, req_https_t request) {
++    uiQuery(response, request, "targets", "UI Targets"sv);
++  }
++
++  void uiMenu(resp_https_t response, req_https_t request) {
++    uiQuery(response, request, "menu", "UI Menu"sv);
++  }
++
++  void uiSelection(resp_https_t response, req_https_t request) {
++    uiQuery(response, request, "selection", "UI Selection"sv);
++  }
++
 +  // ---------------------------------------------------------------------------------------------
 +  // RemoteDesk: file transfer between the phone and the PC.
 +  //   phone -> PC: POST /actions/upload?name=  body = file bytes  -> <Desktop>\来自手机\<name>
@@ -536,6 +576,43 @@ index ef5f6fe..0e2a1ce 100644
 +      std::filesystem::create_directories(dir, ec);
 +    }
 +    return dir;
++  }
++
++  // RemoteDesk: an image from the phone goes into the PC clipboard (the phone then presses Ctrl+V).
++  // WeChat's own screenshot comes out black on the phone's virtual display, so the phone grabs the frame itself.
++  // The file is handed to the helper (running as the logged-in user, who owns the clipboard) through ProgramData.
++  void clipImage(resp_https_t response, req_https_t request) {
++    print_req<SunshineHTTPS>(request);
++    if (!verify_streaming_client(response, request, PERM::clipboard_set, "Clipboard Image"sv)) {
++      return;
++    }
++    std::string body = request->content.string();
++    if (body.size() < 8 || body.size() > 40u * 1024 * 1024) {
++      write_json(response, R"({"ok":false,"error":"bad size"})", SimpleWeb::StatusCode::client_error_bad_request);
++      return;
++    }
++    wchar_t pd[MAX_PATH] {};
++    if (!GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH)) {
++      write_json(response, R"({"ok":false})");
++      return;
++    }
++    std::error_code ec;
++    auto dir = std::filesystem::path(pd) / L"RemoteDesk";
++    std::filesystem::create_directories(dir, ec);
++    static std::atomic<unsigned> counter {0};
++    auto file = dir / ("clip-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(counter++) + ".png");
++    FILE *f = _wfopen(file.wstring().c_str(), L"wb");
++    bool ok = f != nullptr && fwrite(body.data(), 1, body.size(), f) == body.size();
++    if (f) {
++      fclose(f);
++    }
++    std::string result;
++    if (ok) {
++      ok = run_helper("clipimage \"" + platf::to_utf8(file.wstring()) + "\"", result) && result.find("\"ok\":true") != std::string::npos;
++    }
++    std::filesystem::remove(file, ec);
++    BOOST_LOG(info) << "Clipboard image from phone: "sv << body.size() << " bytes "sv << (ok ? "ok"sv : "failed"sv);
++    write_json(response, ok ? R"({"ok":true})" : R"({"ok":false})");
 +  }
 +
 +  void uploadFile(resp_https_t response, req_https_t request) {
@@ -974,11 +1051,12 @@ index ef5f6fe..0e2a1ce 100644
    void setup(const std::string &pkey, const std::string &cert) {
      conf_intern.pkey = pkey;
      conf_intern.servercert = cert;
-@@ -1728,6 +2518,21 @@ namespace nvhttp {
+@@ -1728,6 +2595,25 @@ namespace nvhttp {
      https_server.resource["^/cancel$"]["GET"] = cancel;
      https_server.resource["^/actions/clipboard$"]["GET"] = getClipboard;
      https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
 +    https_server.resource["^/actions/upload$"]["POST"] = uploadFile;
++    https_server.resource["^/actions/clipimage$"]["POST"] = clipImage;
 +    https_server.resource["^/actions/files$"]["GET"] = listFiles;
 +    https_server.resource["^/actions/download$"]["GET"] = downloadFile;
 +#ifdef _WIN32
@@ -992,11 +1070,14 @@ index ef5f6fe..0e2a1ce 100644
 +    https_server.resource["^/actions/launch$"]["POST"] = launchApp;
 +    https_server.resource["^/actions/power$"]["POST"] = powerOp;
 +    https_server.resource["^/actions/focusrect$"]["GET"] = focusRect;
++    https_server.resource["^/actions/targets$"]["GET"] = uiTargets;
++    https_server.resource["^/actions/menu$"]["GET"] = uiMenu;
++    https_server.resource["^/actions/selection$"]["GET"] = uiSelection;
 +#endif
  
      https_server.config.reuse_address = true;
      https_server.config.address = net::af_to_any_address_string(address_family);
-@@ -1736,6 +2541,7 @@ namespace nvhttp {
+@@ -1736,6 +2622,7 @@ namespace nvhttp {
      http_server.default_resource["GET"] = not_found<SimpleWeb::HTTP>;
      http_server.resource["^/serverinfo$"]["GET"] = serverinfo<SimpleWeb::HTTP>;
      http_server.resource["^/pair$"]["GET"] = pair<SimpleWeb::HTTP>;
@@ -1326,10 +1407,10 @@ index 4bb5a86..b239d82 100644
  	bool getDisplayHDRByName(const wchar_t* displayName);
 diff --git a/src/platform/windows/window_control.cpp b/src/platform/windows/window_control.cpp
 new file mode 100644
-index 0000000..4e4cf5d
+index 0000000..e083505
 --- /dev/null
 +++ b/src/platform/windows/window_control.cpp
-@@ -0,0 +1,759 @@
+@@ -0,0 +1,865 @@
 +/**
 + * @file src/platform/windows/window_control.cpp
 + * @brief Window listing / activation for the iOS client's "switch program" panel.
@@ -1574,8 +1655,34 @@ index 0000000..4e4cf5d
 +      POINT ws = workspace_origin();
 +      RECT screen = wp.rcNormalPosition;
 +      OffsetRect(&screen, ws.x, ws.y);
-+      if (MonitorFromRect(&screen, MONITOR_DEFAULTTONULL) == target && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == target) {
++      // The window must also really fit the target: after the phone's display is added (and made primary) a maximized
++      // window can keep the size of the monitor it was maximized on, e.g. 3448x1400 hanging over a 1320x2508 phone screen.
++      // Windows still reports it as maximized "on" the phone's display, but the phone sees only a slice of it, or nothing.
++      RECT wr {};
++      GetWindowRect(hwnd, &wr);
++      const RECT &mon = mi.rcMonitor;
++      POINT wc {(wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2};
++      bool fits = IsIconic(hwnd) ||
++                  (PtInRect(&mon, wc) && (wr.right - wr.left) <= (mon.right - mon.left) + 64 &&
++                   (wr.bottom - wr.top) <= (mon.bottom - mon.top) + 64);
++      if (fits && MonitorFromRect(&screen, MONITOR_DEFAULTTONULL) == target && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) == target) {
++        // On the phone's screen but partly outside it (e.g. WeChat's Favorites window opening at its old spot):
++        // slide it in, keeping its size where it fits. A few pixels over the edge is just the invisible resize border.
++        const LONG slack = 12;
++        bool inside = wr.left >= mon.left - slack && wr.top >= mon.top - slack && wr.right <= mon.right + slack && wr.bottom <= mon.bottom + slack;
++        if (!inside && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
++          const RECT &work = mi.rcWork;
++          LONG w = std::min(wr.right - wr.left, work.right - work.left), h = std::min(wr.bottom - wr.top, work.bottom - work.top);
++          LONG x = std::clamp(wr.left, work.left, work.right - w), y = std::clamp(wr.top, work.top, work.bottom - h);
++          SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
++          BOOST_LOG(info) << "window_control: window 0x"sv << std::hex << reinterpret_cast<std::uintptr_t>(hwnd) << std::dec
++                          << " stuck out of the phone screen, moved in"sv;
++        }
 +        return;
++      }
++      if (!fits) {
++        BOOST_LOG(info) << "window_control: window 0x"sv << std::hex << reinterpret_cast<std::uintptr_t>(hwnd) << std::dec
++                        << " has a stale size "sv << (wr.right - wr.left) << 'x' << (wr.bottom - wr.top) << ", fitting it to the phone screen"sv;
 +      }
 +
 +      if (IsZoomed(hwnd)) {
@@ -1891,6 +1998,31 @@ index 0000000..4e4cf5d
 +
 +  bool bring_to_front(HWND hwnd);
 +
++  namespace {
++    bool fills_work_area(HWND hwnd, const RECT &work) {
++      RECT wr {};
++      GetWindowRect(hwnd, &wr);
++      return std::abs((wr.right - wr.left) - (work.right - work.left)) <= 40 && std::abs((wr.bottom - wr.top) - (work.bottom - work.top)) <= 40;
++    }
++
++    /** After SW_MAXIMIZE: if the window still does not fill the phone's screen, size it to the work area directly. */
++    void ensure_fills(HWND hwnd, HMONITOR stream) {
++      MONITORINFO mi {sizeof(mi)};
++      if (!stream || !GetMonitorInfoW(stream, &mi) || fills_work_area(hwnd, mi.rcWork)) {
++        return;
++      }
++      RECT wr {};
++      GetWindowRect(hwnd, &wr);
++      const RECT &work = mi.rcWork;
++      if (IsZoomed(hwnd)) {
++        ShowWindow(hwnd, SW_SHOWNOACTIVATE);  // un-maximize without changing focus, then size it ourselves
++      }
++      SetWindowPos(hwnd, nullptr, work.left, work.top, work.right - work.left, work.bottom - work.top, SWP_NOZORDER | SWP_NOACTIVATE);
++      BOOST_LOG(info) << "window_control: maximize left 0x"sv << std::hex << reinterpret_cast<std::uintptr_t>(hwnd) << std::dec << " at "sv
++                      << (wr.right - wr.left) << 'x' << (wr.bottom - wr.top) << ", sized it to the phone screen"sv;
++    }
++  }  // namespace
++
 +  bool activate_window(std::uint64_t value, const std::string &display) {
 +    platf::syncThreadDesktop();
 +    dpi_scope_t dpi;
@@ -1911,6 +2043,7 @@ index 0000000..4e4cf5d
 +    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
 +    if ((style & WS_MAXIMIZEBOX) && (style & WS_THICKFRAME)) {
 +      ShowWindow(hwnd, SW_MAXIMIZE);
++      ensure_fills(hwnd, stream);
 +    } else {
 +      ShowWindow(hwnd, SW_SHOWNORMAL);
 +    }
@@ -1939,6 +2072,60 @@ index 0000000..4e4cf5d
 +    }
 +
 +    return GetForegroundWindow() == hwnd;
++  }
++
++  void refit_after_resize(const std::string &display) {
++    platf::syncThreadDesktop();
++    dpi_scope_t dpi;
++    HMONITOR stream = stream_monitor(display);
++    MONITORINFO mi {sizeof(mi)};
++    if (!stream || !GetMonitorInfoW(stream, &mi)) {
++      return;
++    }
++    const RECT &work = mi.rcWork;
++    LONG workW = work.right - work.left, workH = work.bottom - work.top;
++    HWND fg = GetForegroundWindow();
++
++    // Every window on the phone's screen, not just the front one: the one behind (e.g. WeChat behind Claude)
++    // must also look right when the user switches to it.
++    for (const auto &w : list_windows(display)) {
++      if (!w.on_stream || w.minimized) {
++        continue;
++      }
++      HWND hwnd = to_hwnd(w.hwnd);
++      RECT wr {};
++      if (!GetWindowRect(hwnd, &wr)) {
++        continue;
++      }
++      LONG ww = wr.right - wr.left, wh = wr.bottom - wr.top;
++      bool zoomed = IsZoomed(hwnd) != FALSE;
++      // Already fills the new screen (a maximized window is a little larger: its invisible borders)
++      if (std::abs(ww - workW) <= 40 && std::abs(wh - workH) <= 40) {
++        continue;
++      }
++      // Was a "full screen" window before the turn: maximized, or (programs that size themselves, like WeChat)
++      // spanning the whole screen one way and at least half of it the other way, or now larger than the screen.
++      bool full = zoomed || ww > workW + 40 || wh > workH + 40 ||
++                  ((ww * 100 >= workW * 95 || wh * 100 >= workH * 95) && ww * 100 >= workW * 45 && wh * 100 >= workH * 45);
++      if (!full) {
++        move_to_monitor(hwnd, stream);  // a smaller window only gets pulled back inside if it sticks out
++        continue;
++      }
++      if (zoomed) {
++        if (hwnd != fg) {
++          continue;  // fixed when the user switches to it (activate re-maximizes a stale window)
++        }
++        ShowWindow(hwnd, SW_RESTORE);
++        move_to_monitor(hwnd, stream);
++        ShowWindow(hwnd, SW_MAXIMIZE);
++        ensure_fills(hwnd, stream);
++      } else {
++        // Fill the work area without activating it or changing the stacking order
++        SetWindowPos(hwnd, nullptr, work.left, work.top, workW, workH, SWP_NOZORDER | SWP_NOACTIVATE);
++      }
++      BOOST_LOG(info) << "window_control: refit after resize: 0x"sv << std::hex << reinterpret_cast<std::uintptr_t>(hwnd) << std::dec
++                      << " ("sv << w.exe << ") "sv << ww << 'x' << wh << " -> "sv << workW << 'x' << workH << (zoomed ? " re-maximized"sv : ""sv);
++    }
 +  }
 +
 +  bool window_op(std::uint64_t value, const std::string &op, const std::string &display) {
@@ -2091,10 +2278,10 @@ index 0000000..4e4cf5d
 +}  // namespace window_control
 diff --git a/src/platform/windows/window_control.h b/src/platform/windows/window_control.h
 new file mode 100644
-index 0000000..73e4ae3
+index 0000000..c2f181c
 --- /dev/null
 +++ b/src/platform/windows/window_control.h
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,82 @@
 +/**
 + * @file src/platform/windows/window_control.h
 + * @brief Enumerate top-level windows, switch to them and arrange them (used by the iOS client's Dock
@@ -2145,6 +2332,14 @@ index 0000000..73e4ae3
 +   * @return false for an unknown op or an invalid window.
 +   */
 +  bool window_op(std::uint64_t hwnd, const std::string &op, const std::string &display = {});
++
++  /**
++   * @brief After the phone's display changed size (the phone was rotated): make the front window fit it again.
++   * Some programs (WeChat, Electron apps) keep the old maximized size, e.g. a portrait-shaped window on a
++   * landscape screen. A stale maximized window is restored and maximized again; a normal window that filled
++   * most of the old screen is maximized; any other window sticking out is slid back in.
++   */
++  void refit_after_resize(const std::string &display);
 +
 +  /**
 +   * @brief After launching an app: wait up to 10 s (in the background) for a new top-level window that
@@ -2419,7 +2614,7 @@ index c426bd9..fecb845 100644
     * @brief Terminates all running streaming sessions.
     */
 diff --git a/src/stream.cpp b/src/stream.cpp
-index bceeb93..d86cd93 100644
+index bceeb93..9ffc7dd 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
 @@ -35,6 +35,16 @@ extern "C" {
@@ -2457,7 +2652,7 @@ index bceeb93..d86cd93 100644
  };
  
  namespace asio = boost::asio;
-@@ -86,6 +100,51 @@ using namespace std::literals;
+@@ -86,6 +100,58 @@ using namespace std::literals;
  
  namespace stream {
  
@@ -2502,6 +2697,13 @@ index bceeb93..d86cd93 100644
 +        }
 +#endif
 +        resize_events->raise(std::make_pair(width, height));
++#ifdef _WIN32
++        if (res == DISP_CHANGE_SUCCESSFUL) {
++          // Give Windows and the programs a moment to react to the new size, then fix windows that did not
++          std::this_thread::sleep_for(std::chrono::milliseconds(450));
++          window_control::refit_after_resize(proc::proc.display_name);
++        }
++#endif
 +      }).detach();
 +    }
 +  }  // namespace display_resize
@@ -2509,7 +2711,7 @@ index bceeb93..d86cd93 100644
    enum class socket_e : int {
      video,  ///< Video
      audio  ///< Audio
-@@ -374,6 +433,7 @@ namespace stream {
+@@ -374,6 +440,7 @@ namespace stream {
  
        safe::mail_raw_t::event_t<bool> idr_events;
        safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;
@@ -2517,7 +2719,7 @@ index bceeb93..d86cd93 100644
  
        std::unique_ptr<platf::deinit_t> qos;
      } video;
-@@ -1034,6 +1094,38 @@ namespace stream {
+@@ -1034,6 +1101,38 @@ namespace stream {
        }
      });
  
@@ -2556,7 +2758,7 @@ index bceeb93..d86cd93 100644
      server->map(packetTypes[IDX_SET_CLIPBOARD], [server](session_t *session, const std::string_view &payload) {
        BOOST_LOG(info) << "type [IDX_SET_CLIPBOARD]: "sv << payload << " size: " << payload.size();
  
-@@ -1956,6 +2048,15 @@ namespace stream {
+@@ -1956,6 +2055,15 @@ namespace stream {
        return session.device_uuid;
      }
  
@@ -2572,7 +2774,7 @@ index bceeb93..d86cd93 100644
      bool uuid_match(const session_t &session, const std::string_view& uuid) {
        return session.device_uuid == uuid;
      }
-@@ -2172,6 +2273,7 @@ namespace stream {
+@@ -2172,6 +2280,7 @@ namespace stream {
  
        session->video.idr_events = mail->event<bool>(mail::idr);
        session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
@@ -6696,10 +6898,10 @@ index 0000000..3dad289
 +}
 diff --git a/tools/remotedesk-helper.cpp b/tools/remotedesk-helper.cpp
 new file mode 100644
-index 0000000..811a3b4
+index 0000000..4cbc6e6
 --- /dev/null
 +++ b/tools/remotedesk-helper.cpp
-@@ -0,0 +1,978 @@
+@@ -0,0 +1,1628 @@
 +// remotedesk-helper: small tasks Apollo runs *as the logged-in user* for the iPhone remote.
 +//
 +//   remotedesk-helper getdpi <\\.\DISPLAYn>             -> {"current":200,"recommended":100,"min":100,"max":300}
@@ -6727,6 +6929,7 @@ index 0000000..811a3b4
 +#include <wincodec.h>
 +#include <uiautomation.h>
 +#include <magnification.h>
++#include <oleacc.h>
 +
 +#include <algorithm>
 +#include <cstdint>
@@ -6845,6 +7048,22 @@ index 0000000..811a3b4
 +    std::string s(n, '\0');
 +    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int) w.size(), s.data(), n, nullptr, nullptr);
 +    return s;
++  }
++
++  std::string to_utf8_str(const std::wstring &w) {
++    if (w.empty()) return {};
++    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int) w.size(), nullptr, 0, nullptr, nullptr);
++    std::string s(n, '\0');
++    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int) w.size(), s.data(), n, nullptr, nullptr);
++    return s;
++  }
++
++  std::wstring platf_from_utf8(const std::string &s) {
++    if (s.empty()) return {};
++    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int) s.size(), nullptr, 0);
++    std::wstring w(n, L'\0');
++    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int) s.size(), w.data(), n);
++    return w;
 +  }
 +
 +  std::string json_str(const std::wstring &w) {
@@ -7026,17 +7245,472 @@ index 0000000..811a3b4
 +  }
 +
 +  // 文字光标（或当前输入框）在哪里：手机弹出键盘时据此把画面抬到正好露出输入位置
++  // ---------------------------------------------------------------------------------------------
++  // UI 自动化：让手机按“手机习惯”操作电脑程序
++  //   targets   —— 前台窗口里能点的控件位置（手机点歪了就吸附到最近的按钮上）
++  //   menu      —— 当前弹出的右键菜单 / 下拉菜单的菜单项（手机用原生大号菜单显示）
++  //   selection —— 选中的文字和位置（手机在旁边弹出“复制 / 粘贴”）
++  // 坐标都换算成相对于手机那块屏（display）的像素。
++
++  // UIA 的属性和控件类型编号（写死数字，不依赖 MinGW 头文件里是否有这些宏）
++  enum : PROPERTYID {
++    kPropBoundingRect = 30001,
++    kPropControlType = 30003,
++    kPropName = 30005,
++    kPropIsEnabled = 30010,
++    kPropIsOffscreen = 30022,
++    kPropIsExpandCollapseAvailable = 30028,
++    kPropIsTextPatternAvailable = 30040,
++    kPropIsValuePatternAvailable = 30043,
++    kPropValueIsReadOnly = 30046,
++  };
++  enum : CONTROLTYPEID {
++    kCtButton = 50000,
++    kCtCheckBox = 50002,
++    kCtComboBox = 50003,
++    kCtEdit = 50004,
++    kCtHyperlink = 50005,
++    kCtListItem = 50007,
++    kCtMenuItem = 50011,
++    kCtRadioButton = 50013,
++    kCtSlider = 50015,
++    kCtSpinner = 50016,
++    kCtTabItem = 50019,
++    kCtTreeItem = 50024,
++    kCtDataItem = 50029,
++    kCtDocument = 50030,
++    kCtSplitButton = 50031,
++    kCtHeaderItem = 50035,
++  };
++  const PATTERNID kTextPatternId = 10014;
++  const CLSID kClsidCUIAutomation {0xff48dba4, 0x60ef, 0x4201, {0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}};
++  const IID kIidIUIAutomation {0x30cbe57d, 0xd9d0, 0x452a, {0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee}};
++  const IID kIidTextPattern {0x32eba289, 0x3583, 0x42c9, {0x9c, 0x59, 0x3b, 0x6d, 0x9a, 0x1e, 0x9b, 0x6a}};
++
++  IUIAutomation *uia_create() {
++    IUIAutomation *uia = nullptr;
++    if (FAILED(CoCreateInstance(kClsidCUIAutomation, nullptr, CLSCTX_INPROC_SERVER, kIidIUIAutomation, reinterpret_cast<void **>(&uia)))) {
++      return nullptr;
++    }
++    return uia;
++  }
++
++  int uia_int(IUIAutomationElement *el, PROPERTYID id, bool cached = false) {
++    VARIANT v;
++    VariantInit(&v);
++    HRESULT hr = cached ? el->GetCachedPropertyValue(id, &v) : el->GetCurrentPropertyValue(id, &v);
++    int out = 0;
++    if (SUCCEEDED(hr)) {
++      if (v.vt == VT_I4) out = v.lVal;
++      else if (v.vt == VT_BOOL) out = v.boolVal != VARIANT_FALSE;
++    }
++    VariantClear(&v);
++    return out;
++  }
++
++  // 焦点控件能不能打字：输入框（非只读），或者可编辑的文档区（Word、网页里的富文本编辑器）
++  bool uia_is_editable(IUIAutomationElement *el) {
++    int type = uia_int(el, kPropControlType);
++    if (type != kCtEdit && type != kCtDocument && type != kCtComboBox) {
++      return false;
++    }
++    if (uia_int(el, kPropIsValuePatternAvailable)) {
++      return !uia_int(el, kPropValueIsReadOnly);
++    }
++    // 没有 Value 模式的文档区（Win11 记事本、Word、网页正文都是 Document）：看文字的“只读”属性
++    if (uia_int(el, kPropIsTextPatternAvailable)) {
++      IUIAutomationTextPattern *text = nullptr;
++      IUIAutomationTextRange *range = nullptr;
++      bool editable = false;
++      if (SUCCEEDED(el->GetCurrentPatternAs(kTextPatternId, kIidTextPattern, reinterpret_cast<void **>(&text))) && text &&
++          SUCCEEDED(text->get_DocumentRange(&range)) && range) {
++        VARIANT v;
++        VariantInit(&v);
++        const TEXTATTRIBUTEID kAttrIsReadOnly = 40015;
++        // 只读 / 可写混在一起时返回的不是 VT_BOOL：网页里夹着输入框，焦点在正文上，不算能打字
++        if (SUCCEEDED(range->GetAttributeValue(kAttrIsReadOnly, &v)) && v.vt == VT_BOOL) {
++          editable = v.boolVal == VARIANT_FALSE;
++        }
++        VariantClear(&v);
++      }
++      if (range) range->Release();
++      if (text) text->Release();
++      return editable;
++    }
++    return type == kCtEdit;
++  }
++
++  bool display_rect(const std::wstring &display, RECT &out) {
++    struct ctx_t {
++      const wchar_t *name;
++      RECT *out;
++      bool found;
++    } ctx {display.c_str(), &out, false};
++    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
++      auto c = reinterpret_cast<ctx_t *>(lp);
++      MONITORINFOEXW m {};
++      m.cbSize = sizeof(m);
++      if (GetMonitorInfoW(mon, &m) && (c->name[0] == 0 ? (m.dwFlags & MONITORINFOF_PRIMARY) != 0 : _wcsicmp(m.szDevice, c->name) == 0)) {
++        *c->out = m.rcMonitor;
++        c->found = true;
++        return FALSE;
++      }
++      return TRUE;
++    }, reinterpret_cast<LPARAM>(&ctx));
++    return ctx.found;
++  }
++
++  // 控件的位置裁到手机屏内；完全不在屏上时返回 false
++  bool clip_to(const RECT &mon, RECT r, RECT &out) {
++    if (r.right <= r.left || r.bottom <= r.top) return false;
++    if (!IntersectRect(&out, &r, &mon)) return false;
++    OffsetRect(&out, -mon.left, -mon.top);
++    return out.right - out.left >= 2 && out.bottom - out.top >= 2;
++  }
++
++  IUIAutomationCondition *uia_types(IUIAutomation *uia, std::initializer_list<int> types) {
++    IUIAutomationCondition *all = nullptr;
++    for (int t : types) {
++      VARIANT v;
++      VariantInit(&v);
++      v.vt = VT_I4;
++      v.lVal = t;
++      IUIAutomationCondition *c = nullptr;
++      if (FAILED(uia->CreatePropertyCondition(kPropControlType, v, &c)) || !c) continue;
++      if (!all) {
++        all = c;
++      } else {
++        IUIAutomationCondition *both = nullptr;
++        uia->CreateOrCondition(all, c, &both);
++        all->Release();
++        c->Release();
++        all = both;
++      }
++    }
++    return all;
++  }
++
++  // targets：前台窗口里能点的控件，{"mw","mh","t":[x,y,w,h, x,y,w,h, ...],"b":[{"i":序号,"n":"按钮名"}, ...]}
++  //   b 只列有名字的按钮（i 是它在 t 里的第几个），手机靠名字找“发送文件”这类按钮去点
++  void ui_targets(const std::wstring &display) {
++    RECT mon;
++    HWND fg = GetForegroundWindow();
++    IUIAutomation *uia = uia_create();
++    if (!display_rect(display, mon) || !fg || !uia) {
++      std::printf("{\"none\":true}\n");
++      if (uia) uia->Release();
++      return;
++    }
++    LONG mw = mon.right - mon.left, mh = mon.bottom - mon.top;
++    std::string out = "{\"mw\":" + std::to_string(mw) + ",\"mh\":" + std::to_string(mh) + ",\"t\":[";
++    std::string named;
++    IUIAutomationElement *root = nullptr;
++    IUIAutomationCondition *types = uia_types(uia, {kCtButton, kCtCheckBox, kCtComboBox, kCtEdit, kCtHyperlink, kCtListItem, kCtMenuItem,
++                                                    kCtRadioButton, kCtSlider, kCtSpinner, kCtTabItem, kCtTreeItem, kCtDataItem, kCtSplitButton,
++                                                    kCtHeaderItem});
++    VARIANT off;
++    VariantInit(&off);
++    off.vt = VT_BOOL;
++    off.boolVal = VARIANT_FALSE;
++    IUIAutomationCondition *onscreen = nullptr, *cond = nullptr;
++    IUIAutomationCacheRequest *cache = nullptr;
++    IUIAutomationElementArray *arr = nullptr;
++    int count = 0;
++    if (types && SUCCEEDED(uia->ElementFromHandle(fg, &root)) && root &&
++        SUCCEEDED(uia->CreatePropertyCondition(kPropIsOffscreen, off, &onscreen)) &&
++        SUCCEEDED(uia->CreateAndCondition(types, onscreen, &cond)) &&
++        SUCCEEDED(uia->CreateCacheRequest(&cache))) {
++      cache->AddProperty(kPropBoundingRect);
++      cache->AddProperty(kPropName);
++      cache->AddProperty(kPropControlType);
++      cache->put_AutomationElementMode(AutomationElementMode_None);
++      if (SUCCEEDED(root->FindAllBuildCache(TreeScope_Descendants, cond, cache, &arr)) && arr) {
++        int n = 0;
++        arr->get_Length(&n);
++        long long monArea = (long long) mw * mh;
++        for (int i = 0; i < n && count < 800; ++i) {
++          IUIAutomationElement *el = nullptr;
++          if (FAILED(arr->GetElement(i, &el)) || !el) continue;
++          RECT r {}, c {};
++          if (SUCCEEDED(el->get_CachedBoundingRectangle(&r)) && clip_to(mon, r, c) &&
++              (long long) (c.right - c.left) * (c.bottom - c.top) < monArea / 2) {
++            int type = uia_int(el, kPropControlType, true);
++            BSTR name = nullptr;
++            if ((type == kCtButton || type == kCtSplitButton) && SUCCEEDED(el->get_CachedName(&name)) && name &&
++                SysStringLen(name) > 0 && SysStringLen(name) < 80) {
++              if (!named.empty()) named += ",";
++              named += "{\"i\":" + std::to_string(count) + ",\"n\":" + json_str(std::wstring(name, SysStringLen(name))) + "}";
++            }
++            if (name) SysFreeString(name);
++            if (count++) out += ",";
++            out += std::to_string(c.left) + "," + std::to_string(c.top) + "," + std::to_string(c.right - c.left) + "," +
++                   std::to_string(c.bottom - c.top);
++          }
++          el->Release();
++        }
++        arr->Release();
++      }
++    }
++    for (IUnknown *p : std::initializer_list<IUnknown *> {cache, cond, onscreen, types, root}) {
++      if (p) p->Release();
++    }
++    uia->Release();
++    std::printf("%s],\"b\":[%s]}\n", out.c_str(), named.c_str());
++  }
++
++  // menu：最上面那个弹出菜单的菜单项。{"mw","mh","items":[{"n","x","y","w","h","e","s"}]}，没有菜单时 {"none":true}
++  //   e = 能不能点；s = 有下一级菜单
++  void ui_menu(const std::wstring &display) {
++    RECT mon;
++    IUIAutomation *uia = uia_create();
++    if (!display_rect(display, mon) || !uia) {
++      std::printf("{\"none\":true}\n");
++      if (uia) uia->Release();
++      return;
++    }
++    // Win11 新式菜单（记事本、资源管理器）顶上那排“剪切 / 复制 / 粘贴”是按钮，也要带上
++    IUIAutomationCondition *items = uia_types(uia, {kCtMenuItem, kCtButton});
++    IUIAutomationCacheRequest *cache = nullptr;
++    uia->CreateCacheRequest(&cache);
++    if (cache) {
++      for (PROPERTYID p : {kPropBoundingRect, kPropName, kPropIsEnabled, kPropIsExpandCollapseAvailable, kPropControlType}) {
++        cache->AddProperty(p);
++      }
++      cache->put_AutomationElementMode(AutomationElementMode_None);
++    }
++    std::string out;
++    int checked = 0;
++    // 按 Z 顺序从最上面往下找：菜单（包括子菜单）都是独立的弹出窗口，最上面的就是最新打开的那一级
++    for (HWND h = GetTopWindow(nullptr); h && checked < 16 && out.empty() && items && cache; h = GetWindow(h, GW_HWNDNEXT)) {
++      if (!IsWindowVisible(h)) continue;
++      RECT wr {}, c {};
++      GetWindowRect(h, &wr);
++      if (!clip_to(mon, wr, c)) continue;
++      ++checked;
++      wchar_t cls[64] {};
++      GetClassNameW(h, cls, 64);
++      LONG style = GetWindowLongW(h, GWL_STYLE);
++      // Win32 菜单是 #32768；Chrome / Electron / Win11 资源管理器的菜单都是 WS_POPUP 弹出窗口
++      if (std::wcscmp(cls, L"#32768") != 0 && !(style & WS_POPUP)) continue;
++      IUIAutomationElement *root = nullptr;
++      IUIAutomationElementArray *arr = nullptr;
++      if (SUCCEEDED(uia->ElementFromHandle(h, &root)) && root &&
++          SUCCEEDED(root->FindAllBuildCache(TreeScope_Subtree, items, cache, &arr)) && arr) {
++        int n = 0, count = 0, menuItems = 0;
++        arr->get_Length(&n);
++        std::string list;
++        for (int i = 0; i < n && count < 60; ++i) {
++          IUIAutomationElement *el = nullptr;
++          if (FAILED(arr->GetElement(i, &el)) || !el) continue;
++          RECT r {}, rc {};
++          BSTR name = nullptr;
++          if (SUCCEEDED(el->get_CachedBoundingRectangle(&r)) && clip_to(mon, r, rc) &&
++              SUCCEEDED(el->get_CachedName(&name)) && name && SysStringLen(name) > 0) {
++            std::wstring n(name, SysStringLen(name));
++            if (uia_int(el, kPropControlType, true) == kCtMenuItem) ++menuItems;
++            if (count++) list += ",";
++            list += "{\"n\":" + json_str(n) + ",\"x\":" + std::to_string(rc.left) + ",\"y\":" + std::to_string(rc.top) +
++                    ",\"w\":" + std::to_string(rc.right - rc.left) + ",\"h\":" + std::to_string(rc.bottom - rc.top) +
++                    ",\"e\":" + (uia_int(el, kPropIsEnabled, true) ? "1" : "0") +
++                    ",\"s\":" + (uia_int(el, kPropIsExpandCollapseAvailable, true) ? "1" : "0") + "}";
++          }
++          if (name) SysFreeString(name);
++          el->Release();
++        }
++        arr->Release();
++        // 只有按钮没有菜单项的弹出窗口（提示框、搜索建议等）不是菜单
++        if (menuItems > 0) {
++          out = "{\"mw\":" + std::to_string(mon.right - mon.left) + ",\"mh\":" + std::to_string(mon.bottom - mon.top) + ",\"items\":[" + list + "]}";
++        }
++      }
++      if (root) root->Release();
++    }
++    if (cache) cache->Release();
++    if (items) items->Release();
++    uia->Release();
++    std::printf("%s\n", out.empty() ? "{\"none\":true}" : out.c_str());
++  }
++
++  // selection：选中的文字。{"text","x","y","w","h","mw","mh","edit"}，没选中时 {"none":true}
++  void ui_selection(const std::wstring &display) {
++    RECT mon;
++    IUIAutomation *uia = uia_create();
++    IUIAutomationElement *focus = nullptr;
++    if (!display_rect(display, mon) || !uia || FAILED(uia->GetFocusedElement(&focus)) || !focus) {
++      std::printf("{\"none\":true}\n");
++      if (uia) uia->Release();
++      return;
++    }
++    bool edit = uia_is_editable(focus);
++    GUITHREADINFO gi {sizeof(gi)};
++    if (GetGUIThreadInfo(0, &gi) && gi.hwndCaret) edit = true;
++
++    // 文字模式可能在焦点控件的上级（网页里点了链接，选区在整个文档上）
++    IUIAutomationTreeWalker *walker = nullptr;
++    uia->get_ControlViewWalker(&walker);
++    IUIAutomationElement *el = focus;
++    el->AddRef();
++    IUIAutomationTextPattern *text = nullptr;
++    for (int depth = 0; el && depth < 10 && !text; ++depth) {
++      if (uia_int(el, kPropIsTextPatternAvailable)) {
++        el->GetCurrentPatternAs(kTextPatternId, kIidTextPattern, reinterpret_cast<void **>(&text));
++      }
++      if (!text) {
++        IUIAutomationElement *parent = nullptr;
++        if (walker) walker->GetParentElement(el, &parent);
++        el->Release();
++        el = parent;
++      }
++    }
++    if (el) el->Release();
++    if (walker) walker->Release();
++
++    std::string out;
++    IUIAutomationTextRangeArray *ranges = nullptr;
++    if (text && SUCCEEDED(text->GetSelection(&ranges)) && ranges) {
++      int n = 0;
++      ranges->get_Length(&n);
++      IUIAutomationTextRange *range = nullptr;
++      BSTR str = nullptr;
++      if (n > 0 && SUCCEEDED(ranges->GetElement(0, &range)) && range && SUCCEEDED(range->GetText(4000, &str)) && str) {
++        std::wstring s(str, SysStringLen(str));
++        // 只有空白（光标所在处的空选区）不算选中
++        if (s.find_first_not_of(L" \t\r\n") != std::wstring::npos) {
++          RECT box {LONG_MAX, LONG_MAX, LONG_MIN, LONG_MIN};
++          SAFEARRAY *rects = nullptr;
++          if (SUCCEEDED(range->GetBoundingRectangles(&rects)) && rects) {
++            double *d = nullptr;
++            LONG lo = 0, hi = -1;
++            SafeArrayGetLBound(rects, 1, &lo);
++            SafeArrayGetUBound(rects, 1, &hi);
++            if (SUCCEEDED(SafeArrayAccessData(rects, reinterpret_cast<void **>(&d)))) {
++              for (LONG i = 0; i + 3 <= hi - lo; i += 4) {
++                box.left = std::min(box.left, (LONG) d[i]);
++                box.top = std::min(box.top, (LONG) d[i + 1]);
++                box.right = std::max(box.right, (LONG) (d[i] + d[i + 2]));
++                box.bottom = std::max(box.bottom, (LONG) (d[i + 1] + d[i + 3]));
++              }
++              SafeArrayUnaccessData(rects);
++            }
++            SafeArrayDestroy(rects);
++          }
++          RECT c {};
++          if (box.left == LONG_MAX) {
++            focus->get_CurrentBoundingRectangle(&box);
++          }
++          if (clip_to(mon, box, c)) {
++            out = "{\"text\":" + json_str(s) + ",\"x\":" + std::to_string(c.left) + ",\"y\":" + std::to_string(c.top) +
++                  ",\"w\":" + std::to_string(c.right - c.left) + ",\"h\":" + std::to_string(c.bottom - c.top) +
++                  ",\"mw\":" + std::to_string(mon.right - mon.left) + ",\"mh\":" + std::to_string(mon.bottom - mon.top) +
++                  ",\"edit\":" + (edit ? "true" : "false") + "}";
++          }
++        }
++      }
++      if (str) SysFreeString(str);
++      if (range) range->Release();
++      ranges->Release();
++    }
++    if (text) text->Release();
++    focus->Release();
++    uia->Release();
++    std::printf("%s\n", out.empty() ? "{\"none\":true}" : out.c_str());
++  }
++
++  // UI 自动化查询放在单独线程里做，最多等 1.5 秒：碰到卡死的程序也不会让手机一直等
++  struct ui_job_t {
++    int kind;
++    std::wstring display;
++  };
++
++  DWORD WINAPI ui_worker(LPVOID p) {
++    auto job = static_cast<ui_job_t *>(p);
++    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++    if (job->kind == 0) ui_targets(job->display);
++    else if (job->kind == 1) ui_menu(job->display);
++    else ui_selection(job->display);
++    std::fflush(stdout);
++    CoUninitialize();
++    return 0;
++  }
++
++  int run_ui_query(int kind, const std::wstring &display) {
++    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
++    ui_job_t job {kind, display};
++    HANDLE t = CreateThread(nullptr, 0, ui_worker, &job, 0, nullptr);
++    if (!t || WaitForSingleObject(t, 1500) != WAIT_OBJECT_0) {
++      std::printf("{\"none\":true,\"timeout\":true}\n");
++      std::fflush(stdout);
++      ExitProcess(0);
++    }
++    CloseHandle(t);
++    return 0;
++  }
++
++  struct FocusSink: IUIAutomationFocusChangedEventHandler {
++    LONG ref = 1;
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
++      static const IID kIidSink {0xc270f6b5, 0x5c69, 0x4290, {0x97, 0x45, 0x7a, 0x7f, 0x97, 0x16, 0x94, 0x68}};
++      if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, kIidSink)) {
++        *ppv = this;
++        AddRef();
++        return S_OK;
++      }
++      *ppv = nullptr;
++      return E_NOINTERFACE;
++    }
++    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&ref); }
++    ULONG STDMETHODCALLTYPE Release() override {
++      LONG r = InterlockedDecrement(&ref);
++      if (!r) delete this;
++      return r;
++    }
++    HRESULT STDMETHODCALLTYPE HandleFocusChangedEvent(IUIAutomationElement *) override { return S_OK; }
++  };
++
++  struct listen_ctx_t {
++    HANDLE ready;
++    HANDLE stop;
++    bool listening;
++  };
++
++  // 在一个 MTA 线程里挂着焦点监听，直到主线程问完（最多 3 秒）
++  DWORD WINAPI uia_listen_thread(LPVOID p) {
++    auto c = static_cast<listen_ctx_t *>(p);
++    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
++    static const CLSID kClsid {0xff48dba4, 0x60ef, 0x4201, {0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}};
++    static const IID kIid {0x30cbe57d, 0xd9d0, 0x452a, {0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee}};
++    IUIAutomation *u = nullptr;
++    auto *sink = new FocusSink();
++    if (SUCCEEDED(CoCreateInstance(kClsid, nullptr, CLSCTX_INPROC_SERVER, kIid, reinterpret_cast<void **>(&u))) && u) {
++      c->listening = SUCCEEDED(u->AddFocusChangedEventHandler(nullptr, sink));
++      SetEvent(c->ready);
++      WaitForSingleObject(c->stop, 3000);
++      u->RemoveAllEventHandlers();
++      u->Release();
++    } else {
++      SetEvent(c->ready);
++    }
++    sink->Release();
++    CoUninitialize();
++    return 0;
++  }
++
 +  int focus_rect(const std::wstring &display) {
 +    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 +
 +    RECT r {};
 +    bool ok = false;
++    bool edit = false;  // 焦点在能打字的地方（手机据此自动弹出键盘）
++    std::string why;    // 排查用：焦点控件是什么（类型 / 类名 / 名字），或者走的是哪条路
++    int tries = 0;
 +    // 1) 系统文字光标（记事本、Word、大多数传统程序）
 +    GUITHREADINFO gi {sizeof(gi)};
 +    if (GetGUIThreadInfo(0, &gi) && gi.hwndCaret && gi.rcCaret.bottom > gi.rcCaret.top) {
 +      r = gi.rcCaret;
 +      MapWindowPoints(gi.hwndCaret, nullptr, reinterpret_cast<POINT *>(&r), 2);
 +      ok = true;
++      edit = true;
++      why = "caret";
 +    }
 +    // 2) UI 自动化：当前获得焦点的输入框（浏览器、Electron、微信等）
 +    if (!ok) {
@@ -7044,14 +7718,97 @@ index 0000000..811a3b4
 +      static const IID kIUIAutomation {0x30cbe57d, 0xd9d0, 0x452a, {0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee}};
 +      IUIAutomation *uia = nullptr;
 +      if (SUCCEEDED(CoCreateInstance(kCUIAutomation, nullptr, CLSCTX_INPROC_SERVER, kIUIAutomation, reinterpret_cast<void **>(&uia))) && uia) {
-+        IUIAutomationElement *el = nullptr;
-+        if (SUCCEEDED(uia->GetFocusedElement(&el)) && el) {
-+          RECT b {};
-+          if (SUCCEEDED(el->get_CurrentBoundingRectangle(&b)) && b.right > b.left && b.bottom > b.top) {
-+            r = b;
-+            ok = true;
++        // Chromium 内核的程序（Claude、Chrome、Edge、VS Code……）平时不把网页内容交给读屏接口，
++        // 问焦点只会得到“整个窗口”。先像读屏软件那样敲一下它显示网页的那个子窗口（OBJID_CLIENT），
++        // 它就会把网页内容的无障碍信息建起来；再到网页内容里找“有键盘焦点”的那个元素。最多等约 1.2 秒
++        wchar_t cls[64] {};
++        HWND fg = GetForegroundWindow();
++        bool chromium = fg && GetClassNameW(fg, cls, 64) && std::wcsncmp(cls, L"Chrome_WidgetWin", 16) == 0;
++        HWND page = nullptr;
++        listen_ctx_t listen {CreateEventW(nullptr, TRUE, FALSE, nullptr), CreateEventW(nullptr, TRUE, FALSE, nullptr), false};
++        HANDLE listener = nullptr;
++        if (chromium) {
++          listener = CreateThread(nullptr, 0, uia_listen_thread, &listen, 0, nullptr);
++          if (listener) WaitForSingleObject(listen.ready, 800);
++          EnumChildWindows(fg, [](HWND h, LPARAM lp) -> BOOL {
++            wchar_t c[64] {};
++            if (GetClassNameW(h, c, 64) && std::wcscmp(c, L"Chrome_RenderWidgetHostHWND") == 0 && IsWindowVisible(h)) {
++              *reinterpret_cast<HWND *>(lp) = h;
++              return FALSE;
++            }
++            return TRUE;
++          }, reinterpret_cast<LPARAM>(&page));
++          IAccessible *acc = nullptr;
++          if (page && SUCCEEDED(AccessibleObjectFromWindow(page, OBJID_CLIENT, IID_IAccessible, reinterpret_cast<void **>(&acc))) && acc) {
++            VARIANT f;
++            VariantInit(&f);
++            acc->get_accFocus(&f);
++            VariantClear(&f);
++            acc->Release();
 +          }
-+          el->Release();
++        }
++        // 网页内容里有键盘焦点的元素（系统焦点只说到“窗口”这一层时用）
++        auto page_focus = [&]() -> IUIAutomationElement * {
++          IUIAutomationElement *root = nullptr, *found = nullptr;
++          IUIAutomationCondition *cond = nullptr;
++          VARIANT yes;
++          VariantInit(&yes);
++          yes.vt = VT_BOOL;
++          yes.boolVal = VARIANT_TRUE;
++          const PROPERTYID kPropHasKeyboardFocus = 30008;
++          if (page && SUCCEEDED(uia->ElementFromHandle(page, &root)) && root &&
++              SUCCEEDED(uia->CreatePropertyCondition(kPropHasKeyboardFocus, yes, &cond)) && cond) {
++            root->FindFirst(TreeScope_Descendants, cond, &found);
++          }
++          if (cond) cond->Release();
++          if (root) root->Release();
++          return found;
++        };
++        for (int attempt = 0; attempt < (chromium ? 10 : 1); attempt++) {
++          if (attempt) Sleep(150);
++          tries = attempt + 1;
++          IUIAutomationElement *el = nullptr;
++          if (SUCCEEDED(uia->GetFocusedElement(&el)) && el && chromium) {
++            int t = uia_int(el, kPropControlType);
++            if (t == 50032 /* Window */ || t == 50033 /* Pane */) {
++              if (IUIAutomationElement *inner = page_focus()) {
++                el->Release();
++                el = inner;
++              }
++            }
++          }
++          if (el) {
++            RECT b {};
++            if (SUCCEEDED(el->get_CurrentBoundingRectangle(&b)) && b.right > b.left && b.bottom > b.top) {
++              r = b;
++              ok = true;
++              edit = uia_is_editable(el);
++            }
++            BSTR cn = nullptr, nm = nullptr;
++            el->get_CurrentClassName(&cn);
++            el->get_CurrentName(&nm);
++            std::wstring wcn = cn ? std::wstring(cn, std::min<UINT>(SysStringLen(cn), 40)) : L"";
++            std::wstring wnm = nm ? std::wstring(nm, std::min<UINT>(SysStringLen(nm), 20)) : L"";
++            if (cn) SysFreeString(cn);
++            if (nm) SysFreeString(nm);
++            why = "type=" + std::to_string(uia_int(el, kPropControlType)) + " value=" + std::to_string(uia_int(el, kPropIsValuePatternAvailable)) +
++                  " ro=" + std::to_string(uia_int(el, kPropValueIsReadOnly)) + " text=" + std::to_string(uia_int(el, kPropIsTextPatternAvailable)) +
++                  " class=" + to_utf8_str(wcn) + " name=" + to_utf8_str(wnm) + " fg=" + to_utf8_str(cls);
++            el->Release();
++          } else {
++            why = "no focused element";
++          }
++          if (edit) break;
++        }
++        if (listener) {
++          SetEvent(listen.stop);
++          WaitForSingleObject(listener, 1500);
++          CloseHandle(listener);
++        }
++        CloseHandle(listen.ready);
++        CloseHandle(listen.stop);
++        if (chromium) {
++          why += std::string(" page=") + (page ? "1" : "0") + " listen=" + (listen.listening ? "1" : "0");
 +        }
 +        uia->Release();
 +      }
@@ -7077,14 +7834,100 @@ index 0000000..811a3b4
 +    }, reinterpret_cast<LPARAM>(&ctx));
 +
 +    POINT center {(r.left + r.right) / 2, (r.top + r.bottom) / 2};
++    if (_wgetenv(L"RD_DEBUG")) {
++      std::fprintf(stderr, "focus ok=%d edit=%d rect=%ld,%ld,%ld,%ld display_found=%d\n", ok, edit, r.left, r.top, r.right, r.bottom, ctx.found);
++    }
++    std::string diag = json_str(platf_from_utf8(why + " tries=" + std::to_string(tries)));
 +    if (!ok || !ctx.found || !PtInRect(&mi.rcMonitor, center)) {
-+      std::printf("{\"none\":true}\n");
++      std::printf("{\"none\":true,\"why\":%s}\n", diag.c_str());
 +      return 0;
 +    }
-+    std::printf("{\"x\":%ld,\"y\":%ld,\"w\":%ld,\"h\":%ld,\"mw\":%ld,\"mh\":%ld}\n",
++    std::printf("{\"x\":%ld,\"y\":%ld,\"w\":%ld,\"h\":%ld,\"mw\":%ld,\"mh\":%ld,\"edit\":%s,\"why\":%s}\n",
 +                r.left - mi.rcMonitor.left, r.top - mi.rcMonitor.top, r.right - r.left, r.bottom - r.top,
-+                mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top);
++                mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top, edit ? "true" : "false", diag.c_str());
 +    return 0;
++  }
++
++  // clipimage <图片文件>：把图片放进剪贴板（CF_DIB，另附原始 PNG），手机随后按 Ctrl+V 贴进微信等程序。
++  //   微信自带的截图在手机那块虚拟屏上截出来是黑的，所以由手机截好画面传过来。
++  int clip_image(const std::wstring &path) {
++    IWICImagingFactory *wic = nullptr;
++    IWICBitmapDecoder *dec = nullptr;
++    IWICBitmapFrameDecode *frame = nullptr;
++    IWICFormatConverter *conv = nullptr;
++    UINT w = 0, h = 0;
++    std::vector<BYTE> px;
++    bool ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
++              SUCCEEDED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
++              SUCCEEDED(dec->GetFrame(0, &frame)) && SUCCEEDED(wic->CreateFormatConverter(&conv)) &&
++              SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
++              SUCCEEDED(conv->GetSize(&w, &h)) && w > 0 && h > 0 && w <= 16384 && h <= 16384;
++    if (ok) {
++      px.resize((size_t) w * h * 4);
++      ok = SUCCEEDED(conv->CopyPixels(nullptr, w * 4, (UINT) px.size(), px.data()));
++    }
++    for (IUnknown *p : std::initializer_list<IUnknown *> {conv, frame, dec, wic}) {
++      if (p) p->Release();
++    }
++    if (!ok) {
++      std::printf("{\"ok\":false,\"error\":\"decode\"}\n");
++      return 1;
++    }
++
++    // CF_DIB：32 位、自下而上
++    size_t stride = (size_t) w * 4;
++    HGLOBAL dib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPINFOHEADER) + px.size());
++    if (!dib) {
++      std::printf("{\"ok\":false,\"error\":\"memory\"}\n");
++      return 1;
++    }
++    auto *bi = static_cast<BITMAPINFOHEADER *>(GlobalLock(dib));
++    ZeroMemory(bi, sizeof(*bi));
++    bi->biSize = sizeof(*bi);
++    bi->biWidth = (LONG) w;
++    bi->biHeight = (LONG) h;
++    bi->biPlanes = 1;
++    bi->biBitCount = 32;
++    bi->biCompression = BI_RGB;
++    bi->biSizeImage = (DWORD) px.size();
++    BYTE *dst = reinterpret_cast<BYTE *>(bi + 1);
++    for (UINT y = 0; y < h; y++) {
++      std::memcpy(dst + (size_t) (h - 1 - y) * stride, px.data() + (size_t) y * stride, stride);
++    }
++    GlobalUnlock(dib);
++
++    // 原始 PNG 也放一份（有的程序优先用它，带透明）
++    HGLOBAL png = nullptr;
++    if (FILE *f = _wfopen(path.c_str(), L"rb")) {
++      std::vector<char> bytes;
++      char buf[65536];
++      size_t n;
++      while ((n = fread(buf, 1, sizeof(buf), f)) > 0) bytes.insert(bytes.end(), buf, buf + n);
++      fclose(f);
++      if (!bytes.empty() && (png = GlobalAlloc(GMEM_MOVEABLE, bytes.size()))) {
++        std::memcpy(GlobalLock(png), bytes.data(), bytes.size());
++        GlobalUnlock(png);
++      }
++    }
++
++    bool opened = false;
++    for (int i = 0; i < 20 && !(opened = OpenClipboard(nullptr)); i++) Sleep(50);  // 别的程序正占着剪贴板时等一下
++    if (!opened) {
++      GlobalFree(dib);
++      if (png) GlobalFree(png);
++      std::printf("{\"ok\":false,\"error\":\"clipboard busy\"}\n");
++      return 1;
++    }
++    EmptyClipboard();
++    bool set = SetClipboardData(CF_DIB, dib) != nullptr;
++    if (!set) GlobalFree(dib);
++    if (png) {
++      UINT fmt = RegisterClipboardFormatW(L"PNG");
++      if (!fmt || !SetClipboardData(fmt, png)) GlobalFree(png);
++    }
++    CloseClipboard();
++    std::printf("{\"ok\":%s,\"w\":%u,\"h\":%u}\n", set ? "true" : "false", w, h);
++    return set ? 0 : 1;
 +  }
 +
 +  int launch(const std::wstring &target) {
@@ -7606,18 +8449,27 @@ index 0000000..811a3b4
 +    std::printf("{\"ok\":%s,\"result\":%ld}\n", r == ERROR_SUCCESS ? "true" : "false", r);
 +    return r == ERROR_SUCCESS ? 0 : 3;
 +  }
++  // targets / menu / selection <\\.\DISPLAYn>：给手机的“手机化操作”用（见 ui_targets 等）
++  if (argc >= 2 && (std::wcscmp(argv[1], L"targets") == 0 || std::wcscmp(argv[1], L"menu") == 0 ||
++                    std::wcscmp(argv[1], L"selection") == 0)) {
++    int kind = std::wcscmp(argv[1], L"targets") == 0 ? 0 : std::wcscmp(argv[1], L"menu") == 0 ? 1 : 2;
++    return run_ui_query(kind, argc >= 3 ? argv[2] : L"");
++  }
 +  if (argc >= 3 && std::wcscmp(argv[1], L"setprimary") == 0) {
 +    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 +    return mirror::set_primary(argv[2]) ? 0 : 1;
 +  }
 +  if (argc >= 2 && (std::wcscmp(argv[1], L"apps") == 0 || std::wcscmp(argv[1], L"appicon") == 0 ||
-+                    std::wcscmp(argv[1], L"launch") == 0 || std::wcscmp(argv[1], L"focusrect") == 0)) {
++                    std::wcscmp(argv[1], L"launch") == 0 || std::wcscmp(argv[1], L"focusrect") == 0 ||
++                    std::wcscmp(argv[1], L"clipimage") == 0)) {
 +    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 +    int rc = 1;
 +    if (std::wcscmp(argv[1], L"apps") == 0) {
 +      rc = list_apps();
 +    } else if (std::wcscmp(argv[1], L"focusrect") == 0) {
 +      rc = focus_rect(argc >= 3 ? argv[2] : L"");
++    } else if (std::wcscmp(argv[1], L"clipimage") == 0) {
++      rc = argc >= 3 ? clip_image(argv[2]) : 1;
 +    } else if (argc >= 3 && std::wcscmp(argv[1], L"appicon") == 0) {
 +      rc = app_icon(argv[2], argc >= 4 ? _wtoi(argv[3]) : 64);
 +    } else if (argc >= 3) {
