@@ -31,7 +31,7 @@
 # =============================================================================================
 set -e
 
-RD_VERSION="1.0.3"
+RD_VERSION="1.0.4"
 FRP_VERSION="0.71.1"
 NAME="remotedesk-frps"
 BIN_DIR="/opt/remotedesk-frp"

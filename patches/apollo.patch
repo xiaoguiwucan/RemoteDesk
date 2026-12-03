@@ -1151,7 +1151,7 @@ index dfb0b16..7ea77cb 100644
        // The DXGI factory from last time is still current, so no encoder changes have occurred.
        return false;
 diff --git a/src/platform/windows/virtual_display.cpp b/src/platform/windows/virtual_display.cpp
-index 7c64983..6c5c078 100644
+index 7c64983..e84a5c7 100644
 --- a/src/platform/windows/virtual_display.cpp
 +++ b/src/platform/windows/virtual_display.cpp
 @@ -1,4 +1,7 @@
@@ -1266,7 +1266,7 @@ index 7c64983..6c5c078 100644
  std::wstring getPrimaryDisplay() {
  	DISPLAY_DEVICEW displayDevice;
  	displayDevice.cb = sizeof(DISPLAY_DEVICE);
-@@ -327,6 +427,110 @@ std::wstring getPrimaryDisplay() {
+@@ -327,6 +427,163 @@ std::wstring getPrimaryDisplay() {
  	return primaryDeviceName;
  }
  
@@ -1307,6 +1307,26 @@ index 7c64983..6c5c078 100644
 +		return std::find(v.begin(), v.end(), s) != v.end();
 +	};
 +
++	auto isInternalPanel = [](DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY tech) {
++		return tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
++		       tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
++	};
++	// 笔记本自带屏只有在它本来就是电脑的主屏时才重新点亮：主人接着外接屏、把笔记本屏关了（Win+P“仅第二屏幕”），
++	// 远程时不该把它又打开。多一块屏也让转屏时 Windows 同时重排三块屏，虚拟屏驱动曾因此崩溃。
++	bool primaryWasInternal = false;
++	for (auto& p : all) {
++		if (!isInternalPanel(p.targetInfo.outputTechnology)) continue;
++		DISPLAYCONFIG_SOURCE_DEVICE_NAME sn{};
++		sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
++		sn.header.size = sizeof(sn);
++		sn.header.adapterId = p.sourceInfo.adapterId;
++		sn.header.id = p.sourceInfo.id;
++		if (DisplayConfigGetDeviceInfo(&sn.header) == ERROR_SUCCESS && _wcsicmp(sn.viewGdiDeviceName, primaryBefore.c_str()) == 0) {
++			primaryWasInternal = true;
++			break;
++		}
++	}
++
 +	std::vector<DISPLAYCONFIG_PATH_INFO> result = active;
 +	int added = 0;
 +	for (auto p : all) {
@@ -1314,6 +1334,9 @@ index 7c64983..6c5c078 100644
 +		bool isVirtual = tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
 +		// 合上盖子的笔记本屏、没接的接口：targetAvailable 为 FALSE，跳过
 +		if (!p.targetInfo.targetAvailable || isVirtual) {
++			continue;
++		}
++		if (isInternalPanel(tech) && !primaryWasInternal) {
 +			continue;
 +		}
 +		auto t = key(p.targetInfo.adapterId, p.targetInfo.id);
@@ -1330,10 +1353,40 @@ index 7c64983..6c5c078 100644
 +		added++;
 +	}
 +
-+	if (added) {
++	// Windows 的布局记忆可能已经把笔记本屏点亮了（以前每次远程都会存一份“笔记本屏亮着”的排列）：关掉它
++	int removed = 0;
++	if (!primaryWasInternal) {
++		std::vector<DISPLAYCONFIG_PATH_INFO> kept;
++		for (auto& p : result) {
++			if (isInternalPanel(p.targetInfo.outputTechnology) && (p.flags & DISPLAYCONFIG_PATH_ACTIVE)) {
++				removed++;
++				continue;
++			}
++			kept.push_back(p);
++		}
++		if (removed) {
++			// 只留下还被引用的模式，并重新编号
++			std::vector<DISPLAYCONFIG_MODE_INFO> keptModes;
++			std::vector<int> remap(modes.size(), -1);
++			for (auto& p : kept) {
++				for (UINT32* idx : {&p.sourceInfo.modeInfoIdx, &p.targetInfo.modeInfoIdx}) {
++					if (*idx == DISPLAYCONFIG_PATH_MODE_IDX_INVALID || *idx >= modes.size()) continue;
++					if (remap[*idx] < 0) {
++						remap[*idx] = (int) keptModes.size();
++						keptModes.push_back(modes[*idx]);
++					}
++					*idx = (UINT32) remap[*idx];
++				}
++			}
++			result = kept;
++			modes = keptModes;
++		}
++	}
++
++	if (added || removed) {
 +		LONG r = SetDisplayConfig((UINT32) result.size(), result.data(), (UINT32) modes.size(), modes.data(),
 +			SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
-+		wprintf(L"[SUDOVDA] Re-activated %d physical display(s): %ld\n", added, r);
++		wprintf(L"[SUDOVDA] Re-activated %d physical display(s), turned off %d laptop panel(s): %ld\n", added, removed, r);
 +		if (r != ERROR_SUCCESS) {
 +			return false;
 +		}
@@ -6898,10 +6951,10 @@ index 0000000..3dad289
 +}
 diff --git a/tools/remotedesk-helper.cpp b/tools/remotedesk-helper.cpp
 new file mode 100644
-index 0000000..4cbc6e6
+index 0000000..d0b08e8
 --- /dev/null
 +++ b/tools/remotedesk-helper.cpp
-@@ -0,0 +1,1628 @@
+@@ -0,0 +1,1668 @@
 +// remotedesk-helper: small tasks Apollo runs *as the logged-in user* for the iPhone remote.
 +//
 +//   remotedesk-helper getdpi <\\.\DISPLAYn>             -> {"current":200,"recommended":100,"min":100,"max":300}
@@ -8056,6 +8109,58 @@ index 0000000..4cbc6e6
 +    logf("view %ldx%ld: phone %dx%d -> %dx%d (scale %.3f)", v.dst.right - v.dst.left, v.dst.bottom - v.dst.top, sw, sh, mw, mh, scale);
 +  }
 +
++  HINSTANCE g_inst = nullptr;
++  HWND g_timer_wnd = nullptr;
++
++  bool make_view(const RECT &dst) {
++    view_t v {};
++    v.dst = dst;
++    v.host = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"RDMirrorHost",
++                             L"远程桌面镜像", WS_POPUP, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
++                             nullptr, nullptr, g_inst, nullptr);
++    if (!v.host) return false;
++    SetLayeredWindowAttributes(v.host, 0, 255, LWA_ALPHA);
++    v.mag = CreateWindowW(L"Magnifier", L"", WS_CHILD | WS_VISIBLE | 0x0001 /* MS_SHOWMAGNIFIEDCURSOR */,
++                          0, 0, 10, 10, v.host, nullptr, g_inst, nullptr);
++    if (!v.mag) {
++      logf("magnifier window failed %lu", GetLastError());
++      DestroyWindow(v.host);
++      return false;
++    }
++    layout(v);
++    MagSetWindowSource(v.mag, g_src);
++    ShowWindow(v.host, SW_SHOWNOACTIVATE);
++    g_views.push_back(v);
++    return true;
++  }
++
++  // 屏幕排列会在串流中途变（手机转屏改分辨率后 Windows 重新排列、某块电脑屏被关掉或接上）。
++  // 镜像窗口要跟着电脑屏走，否则旧位置上的镜像会压到手机屏上，手机里看到“两个一样的窗口”。
++  void sync_views() {
++    std::vector<RECT> mons = other_monitors();
++    bool same = mons.size() == g_views.size();
++    for (size_t i = 0; same && i < mons.size(); i++) same = EqualRect(&mons[i], &g_views[i].dst) != FALSE;
++    if (same) return;
++    while (g_views.size() > mons.size()) {
++      DestroyWindow(g_views.back().host);
++      g_views.pop_back();
++    }
++    for (size_t i = 0; i < mons.size(); i++) {
++      RECT overlap {};
++      if (IntersectRect(&overlap, &mons[i], &g_src)) continue;  // 不可能，但万一和手机屏重叠就不放
++      if (i < g_views.size()) {
++        view_t &v = g_views[i];
++        v.dst = mons[i];
++        SetWindowPos(v.host, HWND_TOPMOST, mons[i].left, mons[i].top, mons[i].right - mons[i].left, mons[i].bottom - mons[i].top,
++                     SWP_NOACTIVATE);
++        layout(v);
++      } else {
++        make_view(mons[i]);
++      }
++    }
++    logf("monitors changed: %zu mirror views", g_views.size());
++  }
++
 +  bool is_app_window(HWND hwnd) {
 +    if (!IsWindowVisible(hwnd) || GetWindowTextLengthW(hwnd) == 0) return false;
 +    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -8225,9 +8330,9 @@ index 0000000..4cbc6e6
 +    static bool done = false;
 +    if (done) return;
 +    done = true;
-+    for (auto &v : g_views) {
-+      KillTimer(v.host, 1);
-+      KillTimer(v.host, 2);
++    if (g_timer_wnd) {
++      KillTimer(g_timer_wnd, 1);
++      KillTimer(g_timer_wnd, 2);
 +    }
 +    ClipCursor(nullptr);
 +    for (auto &v : g_views) ShowWindow(v.host, SW_HIDE);
@@ -8264,6 +8369,7 @@ index 0000000..4cbc6e6
 +        if (!EqualRect(&now, &g_src)) {
 +          g_src = now;  // phone rotated
 +          for (auto &v : g_views) layout(v);
++          sync_views();
 +        }
 +        for (auto &v : g_views) {
 +          MagSetWindowSource(v.mag, g_src);
@@ -8274,6 +8380,7 @@ index 0000000..4cbc6e6
 +          RECT clip {};
 +          if (!GetClipCursor(&clip) || !EqualRect(&clip, &g_src)) ClipCursor(&g_src);
 +          hide_phone_taskbars();
++          sync_views();
 +          for (auto &v : g_views) SetWindowPos(v.host, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 +        }
 +        return 0;
@@ -8319,6 +8426,7 @@ index 0000000..4cbc6e6
 +    find_display(g_src);
 +
 +    HINSTANCE inst = GetModuleHandleW(nullptr);
++    g_inst = inst;
 +    WNDCLASSEXW wc {sizeof(wc)};
 +    wc.lpfnWndProc = host_proc;
 +    wc.hInstance = inst;
@@ -8328,23 +8436,7 @@ index 0000000..4cbc6e6
 +    RegisterClassExW(&wc);
 +
 +    for (const RECT &dst : other_monitors()) {
-+      view_t v {};
-+      v.dst = dst;
-+      v.host = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
-+                               L"远程桌面镜像", WS_POPUP, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
-+                               nullptr, nullptr, inst, nullptr);
-+      SetLayeredWindowAttributes(v.host, 0, 255, LWA_ALPHA);
-+      v.mag = CreateWindowW(L"Magnifier", L"", WS_CHILD | WS_VISIBLE | 0x0001 /* MS_SHOWMAGNIFIEDCURSOR */,
-+                            0, 0, 10, 10, v.host, nullptr, inst, nullptr);
-+      if (!v.mag) {
-+        logf("magnifier window failed %lu", GetLastError());
-+        DestroyWindow(v.host);
-+        continue;
-+      }
-+      layout(v);
-+      MagSetWindowSource(v.mag, g_src);
-+      ShowWindow(v.host, SW_SHOWNOACTIVATE);
-+      g_views.push_back(v);
++      make_view(dst);
 +    }
 +    if (g_views.empty()) {
 +      logf("no PC monitor to mirror on");
@@ -8357,7 +8449,8 @@ index 0000000..4cbc6e6
 +    SetCursorPos((g_src.left + g_src.right) / 2, (g_src.top + g_src.bottom) / 2);
 +
 +    // Timer 1: redraw ~60 times a second. Timer 2: housekeeping twice a second.
-+    HWND timer_wnd = g_views.empty() ? CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr) : g_views[0].host;
++    HWND timer_wnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
++    g_timer_wnd = timer_wnd;
 +    SetTimer(timer_wnd, 1, 16, nullptr);
 +    SetTimer(timer_wnd, 2, 500, nullptr);
 +

@@ -32900,7 +32900,7 @@ index 0dbc0e3..a566164 100644
          return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
      }
 diff --git a/Moonlight.xcodeproj/project.pbxproj b/Moonlight.xcodeproj/project.pbxproj
-index e686ec1..84f0242 100644
+index e686ec1..e448138 100644
 --- a/Moonlight.xcodeproj/project.pbxproj
 +++ b/Moonlight.xcodeproj/project.pbxproj
 @@ -7,6 +7,42 @@
@@ -33167,7 +33167,7 @@ index e686ec1..84f0242 100644
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/tvOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.3;
++				MARKETING_VERSION = 1.0.4;
  				MTL_ENABLE_DEBUG_INFO = YES;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -33176,7 +33176,7 @@ index e686ec1..84f0242 100644
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/tvOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.3;
++				MARKETING_VERSION = 1.0.4;
  				MTL_ENABLE_DEBUG_INFO = NO;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -33185,7 +33185,7 @@ index e686ec1..84f0242 100644
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.3;
++				MARKETING_VERSION = 1.0.4;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
  				PROVISIONING_PROFILE = "";
@@ -33194,7 +33194,7 @@ index e686ec1..84f0242 100644
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.3;
++				MARKETING_VERSION = 1.0.4;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
  				PROVISIONING_PROFILE = "";
