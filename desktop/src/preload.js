@@ -31,6 +31,9 @@ contextBridge.exposeInMainWorld('rd', {
   serverSetup: (opts) => invoke('server:setup', opts),
   onServerLog: (cb) => ipcRenderer.on('server:log', (e, line) => cb(line)),
   pairQr: () => invoke('pair:qr'),
+  tvDiscover: () => invoke('tv:discover'),
+  tvAdd: (ip, port, name) => invoke('tv:add', { ip, port, name }),
+  tvStatus: (ip, port) => invoke('tv:status', { ip, port }),
   openWeb: () => invoke('web:open'),
 
   files: () => invoke('files:list'),

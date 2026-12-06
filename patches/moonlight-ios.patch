@@ -17681,10 +17681,10 @@ index 0000000..06abf8a
 +@end
 diff --git a/Limelight/RemoteDesk/RDHostActions.h b/Limelight/RemoteDesk/RDHostActions.h
 new file mode 100644
-index 0000000..b06df8e
+index 0000000..9c238ac
 --- /dev/null
 +++ b/Limelight/RemoteDesk/RDHostActions.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +//
 +//  RDHostActions.h
 +//  远程桌面：Dock 用到的电脑端接口（窗口列表 / 窗口操作 / 程序列表 / 图标 / 启动程序）
@@ -17729,6 +17729,8 @@ index 0000000..b06df8e
 +
 +// 结束电脑上的会话（主动断开时用：电脑马上恢复原来的屏幕）
 +- (void)quitSession;
++// 断线后先问电脑：是不是被别的设备（投影仪）接管了？是就回调接管它的设备名，不是（或问不到）回调 nil
++- (void)checkTakenOver:(void (^)(NSString* _Nullable byName))completion;
 +// 电源：op 是 lock / sleep / restart / shutdown
 +- (void)powerOp:(NSString*)op completion:(void (^)(BOOL ok))completion;
 +
@@ -17752,10 +17754,10 @@ index 0000000..b06df8e
 +NS_ASSUME_NONNULL_END
 diff --git a/Limelight/RemoteDesk/RDHostActions.m b/Limelight/RemoteDesk/RDHostActions.m
 new file mode 100644
-index 0000000..43d5f46
+index 0000000..82b3f70
 --- /dev/null
 +++ b/Limelight/RemoteDesk/RDHostActions.m
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,406 @@
 +//
 +//  RDHostActions.m
 +//  远程桌面：Dock 用到的电脑端接口
@@ -17823,6 +17825,19 @@ index 0000000..43d5f46
 +        HttpResponse* resp = [[HttpResponse alloc] init];
 +        [hMan executeRequestSynchronously:[HttpRequest requestForResponse:resp withUrlRequest:[hMan newQuitAppRequest]]];
 +        Log(LOG_I, @"Quit session on host: %@", [resp isStatusOk] ? @"ok" : resp.statusMessage);
++    });
++}
++
++- (void)checkTakenOver:(void (^)(NSString*))completion {
++    dispatch_async(_queue, ^{
++        HttpManager* hMan = [self newHttpManager];
++        id json = [self json:[self send:[hMan newActionRequest:@"kicked" method:@"GET" timeout:3]]];
++        NSString* by = nil;
++        if ([json isKindOfClass:[NSDictionary class]] && [json[@"kicked"] boolValue]) {
++            id name = json[@"by"];
++            by = [name isKindOfClass:[NSString class]] && [name length] ? name : @"另一台设备";
++        }
++        dispatch_async(dispatch_get_main_queue(), ^{ completion(by); });
 +    });
 +}
 +
@@ -21216,10 +21231,10 @@ index 0000000..06fd701
 +@end
 diff --git a/Limelight/RemoteDesk/RDPictureInPicture.h b/Limelight/RemoteDesk/RDPictureInPicture.h
 new file mode 100644
-index 0000000..046a4c5
+index 0000000..45c720c
 --- /dev/null
 +++ b/Limelight/RemoteDesk/RDPictureInPicture.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,62 @@
 +//
 +//  RDPictureInPicture.h
 +//  远程桌面：画中画悬浮窗 + 切到后台时保持连接
@@ -21272,15 +21287,22 @@ index 0000000..046a4c5
 +- (BOOL)start;
 +- (void)stop;
 +
++// 连接断了（或还没连上）时关掉“回桌面自动画中画”，连上后再打开：
++// 不然断开后回到手机桌面，会弹出一个停在最后一帧的小窗
++- (void)setAutoStartAllowed:(BOOL)allowed;
++
++// 彻底收掉：关自动画中画、停小窗、和画面图层脱开。断开连接时用（光 stop 不够，控制器还活着就还会自动弹）
++- (void)invalidate;
++
 +@end
 +
 +NS_ASSUME_NONNULL_END
 diff --git a/Limelight/RemoteDesk/RDPictureInPicture.m b/Limelight/RemoteDesk/RDPictureInPicture.m
 new file mode 100644
-index 0000000..4b642d9
+index 0000000..076b977
 --- /dev/null
 +++ b/Limelight/RemoteDesk/RDPictureInPicture.m
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,244 @@
 +//
 +//  RDPictureInPicture.m
 +//  远程桌面：画中画悬浮窗 + 切到后台时保持连接
@@ -21300,6 +21322,7 @@ index 0000000..4b642d9
 +    id _controller;   // AVPictureInPictureController（iOS 15+）
 +    __weak AVSampleBufferDisplayLayer* _layer;
 +    BOOL _active;
++    BOOL _autoStartAllowed;   // 连接正常时才允许回桌面自动画中画
 +}
 +
 +#pragma mark - 设置
@@ -21386,6 +21409,7 @@ index 0000000..4b642d9
 +- (instancetype)initWithDelegate:(id<RDPictureInPictureDelegate>)delegate {
 +    self = [super init];
 +    _delegate = delegate;
++    _autoStartAllowed = YES;
 +    return self;
 +}
 +
@@ -21413,8 +21437,30 @@ index 0000000..4b642d9
 +- (void)updateAutoStart {
 +    if (@available(iOS 15.0, *)) {
 +        AVPictureInPictureController* c = _controller;
-+        c.canStartPictureInPictureAutomaticallyFromInline = RDPictureInPicture.autoStartEnabled;
++        c.canStartPictureInPictureAutomaticallyFromInline = RDPictureInPicture.autoStartEnabled && _autoStartAllowed;
 +    }
++}
++
++- (void)setAutoStartAllowed:(BOOL)allowed {
++    _autoStartAllowed = allowed;
++    [self updateAutoStart];
++}
++
++- (void)invalidate {
++    _autoStartAllowed = NO;
++    if (@available(iOS 15.0, *)) {
++        AVPictureInPictureController* c = _controller;
++        c.canStartPictureInPictureAutomaticallyFromInline = NO;
++        if (c.isPictureInPictureActive) {
++            [c stopPictureInPicture];
++        }
++        c.contentSource = nil;
++        c.delegate = nil;
++    }
++    _controller = nil;
++    _layer = nil;
++    _active = NO;
++    Log(LOG_I, @"Picture in picture invalidated");
 +}
 +
 +- (BOOL)active {
@@ -30121,7 +30167,7 @@ index bf64803..52703f0 100755
  
  - (void)loadView
 diff --git a/Limelight/ViewControllers/StreamFrameViewController.m b/Limelight/ViewControllers/StreamFrameViewController.m
-index a4c8f34..0f4440d 100644
+index a4c8f34..66f0e9e 100644
 --- a/Limelight/ViewControllers/StreamFrameViewController.m
 +++ b/Limelight/ViewControllers/StreamFrameViewController.m
 @@ -30,6 +30,277 @@
@@ -30518,73 +30564,77 @@ index a4c8f34..0f4440d 100644
      [_streamView setupStreamView:_controllerSupport interactionDelegate:self config:self.streamConfig];
      
  #if TARGET_OS_TV
-@@ -115,101 +460,1426 @@
-         _menuTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPauseButtonPressed:)];
-         _menuTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypeMenu)];
+@@ -129,12 +474,7 @@
+     [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
  
--        _playPauseTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPlayPauseButtonPressed:)];
--        _playPauseTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypePlayPause)];
--        
--        _menuDoubleTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPauseButtonDoublePressed:)];
--        _menuDoubleTapGestureRecognizer.numberOfTapsRequired = 2;
--        [_menuTapGestureRecognizer requireGestureRecognizerToFail:_menuDoubleTapGestureRecognizer];
--        _menuDoubleTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypeMenu)];
-+        _playPauseTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPlayPauseButtonPressed:)];
-+        _playPauseTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypePlayPause)];
-+        
-+        _menuDoubleTapGestureRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(controllerPauseButtonDoublePressed:)];
-+        _menuDoubleTapGestureRecognizer.numberOfTapsRequired = 2;
-+        [_menuTapGestureRecognizer requireGestureRecognizerToFail:_menuDoubleTapGestureRecognizer];
-+        _menuDoubleTapGestureRecognizer.allowedPressTypes = @[@(UIPressTypeMenu)];
-+    }
-+    
-+    [self.view addGestureRecognizer:_menuTapGestureRecognizer];
-+    [self.view addGestureRecognizer:_menuDoubleTapGestureRecognizer];
-+    [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
-+
-+#else
+ #else
+-    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped)];
+-    _exitSwipeRecognizer.edges = UIRectEdgeLeft;
+-    _exitSwipeRecognizer.delaysTouchesBegan = NO;
+-    _exitSwipeRecognizer.delaysTouchesEnded = NO;
+-    
+-    [self.view addGestureRecognizer:_exitSwipeRecognizer];
 +    // 远程桌面：不再用“从左边缘滑动”断开（操作时容易误触），断开放在工具面板里并需要确认
-+#endif
-+    
-+    _tipLabel = [[UILabel alloc] init];
-+    [_tipLabel setUserInteractionEnabled:NO];
-+    
-+#if TARGET_OS_TV
-+    [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
-+#else
+ #endif
+     
+     _tipLabel = [[UILabel alloc] init];
+@@ -143,7 +483,7 @@
+ #if TARGET_OS_TV
+     [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
+ #else
+-    [_tipLabel setText:@"Tip: Swipe from the left edge to disconnect from your PC"];
 +    [_tipLabel setText:@"提示：点悬浮球打开工具，三指轻点呼出键盘"];
-+#endif
-+    
-+    [_tipLabel sizeToFit];
-+    _tipLabel.textColor = [UIColor whiteColor];
-+    _tipLabel.textAlignment = NSTextAlignmentCenter;
-+    _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
-+    
+ #endif
+     
+     [_tipLabel sizeToFit];
+@@ -151,11 +491,15 @@
+     _tipLabel.textAlignment = NSTextAlignmentCenter;
+     _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
+     
 +    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"RDDemo"]) {
 +        [self startDemo];
 +    } else {
-+    _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
-+                                            renderView:_streamView
-+                                   connectionCallbacks:self];
-+    NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
-+    [opQueue addOperation:_streamMan];
+     _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
+                                             renderView:_streamView
+                                    connectionCallbacks:self];
+     NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
+     [opQueue addOperation:_streamMan];
 +    }
-+    
-+    [[NSNotificationCenter defaultCenter] addObserver:self
-+                                             selector:@selector(applicationWillResignActive:)
-+                                                 name:UIApplicationWillResignActiveNotification
-+                                               object:nil];
-+    
-+    [[NSNotificationCenter defaultCenter] addObserver: self
-+                                             selector: @selector(applicationDidBecomeActive:)
-+                                                 name: UIApplicationDidBecomeActiveNotification
-+                                               object: nil];
-+    
-+    [[NSNotificationCenter defaultCenter] addObserver: self
-+                                             selector: @selector(applicationDidEnterBackground:)
-+                                                 name: UIApplicationDidEnterBackgroundNotification
-+                                               object: nil];
-+
+     
+     [[NSNotificationCenter defaultCenter] addObserver:self
+                                              selector:@selector(applicationWillResignActive:)
+@@ -172,45 +516,1371 @@
+                                                  name: UIApplicationDidEnterBackgroundNotification
+                                                object: nil];
+ 
+-#if 0
+-    // FIXME: This doesn't work reliably on iPad for some reason. Showing and hiding the keyboard
+-    // several times in a row will not correctly restore the state of the UIScrollView.
+-    [[NSNotificationCenter defaultCenter] addObserver: self
+-                                             selector: @selector(keyboardWillShow:)
+-                                                 name: UIKeyboardWillShowNotification
+-                                               object: nil];
+-    
+-    [[NSNotificationCenter defaultCenter] addObserver: self
+-                                             selector: @selector(keyboardWillHide:)
+-                                                 name: UIKeyboardWillHideNotification
+-                                               object: nil];
+-#endif
+-    
+-    // Only enable scroll and zoom in absolute touch mode
+-    if (_settings.absoluteTouchMode) {
+-        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.frame];
+-#if !TARGET_OS_TV
+-        [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
+-#endif
+-        [_scrollView setShowsHorizontalScrollIndicator:NO];
+-        [_scrollView setShowsVerticalScrollIndicator:NO];
+-        [_scrollView setDelegate:self];
+-        [_scrollView setMaximumZoomScale:10.0f];
+-        
+-        // Add StreamView inside a UIScrollView for absolute mode
+-        [_scrollView addSubview:_streamView];
+-        [self.view addSubview:_scrollView];
 +#if !TARGET_OS_TV
 +    // 远程桌面：键盘弹出时把画面上移，避免挡住正在输入的位置
 +    [[NSNotificationCenter defaultCenter] addObserver:self
@@ -31788,7 +31838,10 @@ index a4c8f34..0f4440d 100644
 +- (void)endRotationMask {
 +    if (!_rotationMasked) {
 +        return;
-+    }
+     }
+-    else {
+-        // Add StreamView directly in relative mode
+-        [self.view addSubview:_streamView];
 +    _rotationMasked = NO;
 +    NSUInteger maskId = _rotationMaskId;
 +    [self waitForFrameOfSize:_requestedStreamSize attempts:20 maskId:maskId];
@@ -31797,7 +31850,11 @@ index a4c8f34..0f4440d 100644
 +- (void)waitForFrameOfSize:(CGSize)size attempts:(int)attempts maskId:(NSUInteger)maskId {
 +    if (maskId != _rotationMaskId) {
 +        return;
-+    }
+     }
+-    
+-    [self.view addSubview:_stageLabel];
+-    [self.view addSubview:_spinner];
+-    [self.view addSubview:_tipLabel];
 +    UIImage* image = [self currentFrameImage];
 +    BOOL matches = image && (int)image.size.width == (int)size.width && (int)image.size.height == (int)size.height;
 +    if (!matches && attempts > 0) {
@@ -31851,8 +31908,8 @@ index a4c8f34..0f4440d 100644
 +            }
 +        }];
 +    });
-+}
-+
+ }
+ 
 +- (void)playTransitionPreview {
 +    if (_rotationMasked) {
 +        return;
@@ -31888,60 +31945,13 @@ index a4c8f34..0f4440d 100644
 +- (void)hideDockForRotation {
 +    if (_dock.hidden) {
 +        return;
-     }
--    
--    [self.view addGestureRecognizer:_menuTapGestureRecognizer];
--    [self.view addGestureRecognizer:_menuDoubleTapGestureRecognizer];
--    [self.view addGestureRecognizer:_playPauseTapGestureRecognizer];
++    }
 +    [UIView animateWithDuration:0.16 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionCurveEaseIn animations:^{
 +        self->_dock.alpha = 0;
 +        self->_dock.transform = CGAffineTransformMakeTranslation(0, 36);
 +    } completion:nil];
 +}
- 
--#else
--    _exitSwipeRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(edgeSwiped)];
--    _exitSwipeRecognizer.edges = UIRectEdgeLeft;
--    _exitSwipeRecognizer.delaysTouchesBegan = NO;
--    _exitSwipeRecognizer.delaysTouchesEnded = NO;
--    
--    [self.view addGestureRecognizer:_exitSwipeRecognizer];
--#endif
--    
--    _tipLabel = [[UILabel alloc] init];
--    [_tipLabel setUserInteractionEnabled:NO];
--    
--#if TARGET_OS_TV
--    [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
--#else
--    [_tipLabel setText:@"Tip: Swipe from the left edge to disconnect from your PC"];
--#endif
--    
--    [_tipLabel sizeToFit];
--    _tipLabel.textColor = [UIColor whiteColor];
--    _tipLabel.textAlignment = NSTextAlignmentCenter;
--    _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
--    
--    _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
--                                            renderView:_streamView
--                                   connectionCallbacks:self];
--    NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
--    [opQueue addOperation:_streamMan];
--    
--    [[NSNotificationCenter defaultCenter] addObserver:self
--                                             selector:@selector(applicationWillResignActive:)
--                                                 name:UIApplicationWillResignActiveNotification
--                                               object:nil];
--    
--    [[NSNotificationCenter defaultCenter] addObserver: self
--                                             selector: @selector(applicationDidBecomeActive:)
--                                                 name: UIApplicationDidBecomeActiveNotification
--                                               object: nil];
--    
--    [[NSNotificationCenter defaultCenter] addObserver: self
--                                             selector: @selector(applicationDidEnterBackground:)
--                                                 name: UIApplicationDidEnterBackgroundNotification
--                                               object: nil];
++
 +// 转完之后：Dock 从下面弹上来（竖屏是整条 Dock，横屏是小把手）
 +- (void)showDockAfterRotation {
 +    if (_dock.hidden) {
@@ -31958,35 +31968,7 @@ index a4c8f34..0f4440d 100644
 +        self->_dock.transform = CGAffineTransformIdentity;
 +    } completion:nil];
 +}
- 
--#if 0
--    // FIXME: This doesn't work reliably on iPad for some reason. Showing and hiding the keyboard
--    // several times in a row will not correctly restore the state of the UIScrollView.
--    [[NSNotificationCenter defaultCenter] addObserver: self
--                                             selector: @selector(keyboardWillShow:)
--                                                 name: UIKeyboardWillShowNotification
--                                               object: nil];
--    
--    [[NSNotificationCenter defaultCenter] addObserver: self
--                                             selector: @selector(keyboardWillHide:)
--                                                 name: UIKeyboardWillHideNotification
--                                               object: nil];
--#endif
--    
--    // Only enable scroll and zoom in absolute touch mode
--    if (_settings.absoluteTouchMode) {
--        _scrollView = [[UIScrollView alloc] initWithFrame:self.view.frame];
--#if !TARGET_OS_TV
--        [_scrollView.panGestureRecognizer setMinimumNumberOfTouches:2];
--#endif
--        [_scrollView setShowsHorizontalScrollIndicator:NO];
--        [_scrollView setShowsVerticalScrollIndicator:NO];
--        [_scrollView setDelegate:self];
--        [_scrollView setMaximumZoomScale:10.0f];
--        
--        // Add StreamView inside a UIScrollView for absolute mode
--        [_scrollView addSubview:_streamView];
--        [self.view addSubview:_scrollView];
++
 +- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
 +    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
 +
@@ -31995,17 +31977,10 @@ index a4c8f34..0f4440d 100644
 +        !CGSizeEqualToSize([self nativeStreamSizeForViewSize:size], _requestedStreamSize);
 +    if (animateStream) {
 +        [self beginRotationMaskToSize:size];
-     }
--    else {
--        // Add StreamView directly in relative mode
--        [self.view addSubview:_streamView];
++    }
 +    if (orientationChanges) {
 +        [self hideDockForRotation];
-     }
--    
--    [self.view addSubview:_stageLabel];
--    [self.view addSubview:_spinner];
--    [self.view addSubview:_tipLabel];
++    }
 +
 +    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
 +        [self layoutRotationOverlayForSize:size];
@@ -32029,11 +32004,12 @@ index a4c8f34..0f4440d 100644
 +        [self->_streamView setNeedsLayout];
 +        [self endRotationMask];
 +    });
- }
++}
 +#endif
- 
++
  - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
      return _streamView;
+ }
 @@ -254,10 +1924,37 @@
  #endif
  
@@ -32096,7 +32072,7 @@ index a4c8f34..0f4440d 100644
 +    [_assist stop];
 +    [_keepAliveTimer invalidate];
 +    _keepAliveTimer = nil;
-+    [_pip stop];
++    [_pip invalidate];
 +    _pip = nil;
 +    [RDPictureInPicture setKeepAliveAudioPlaying:NO];
 +    if (_pendingResize) {
@@ -32120,7 +32096,7 @@ index a4c8f34..0f4440d 100644
      // Terminate the stream if the app is inactive for 60 seconds
      Log(LOG_I, @"Starting inactivity termination timer");
      _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:60
-@@ -347,18 +2075,156 @@
+@@ -347,18 +2075,166 @@
          [_inactivityTimer invalidate];
          _inactivityTimer = nil;
      }
@@ -32132,7 +32108,16 @@ index a4c8f34..0f4440d 100644
 +        // 从后台回来：自动续上（电脑那边的会话还在）
 +        _suspendedForBackground = NO;
 +        Log(LOG_I, @"Back in foreground: resuming stream");
-+        [self retryConnection];
++        __weak StreamFrameViewController* weakSelf = self;
++        [_hostActions checkTakenOver:^(NSString* by) {
++            StreamFrameViewController* s = weakSelf;
++            if (!s || s.navigationController.topViewController != s) return;
++            if (by) {
++                [s endBecauseTakenOverBy:by];
++            } else {
++                [s retryConnection];
++            }
++        }];
 +    } else if (_streamConnected) {
 +        // 后台一直连着：画中画收回到全屏，要一个关键帧，马上就有画面
 +        [RDPictureInPicture setKeepAliveAudioPlaying:NO];
@@ -32237,6 +32222,7 @@ index a4c8f34..0f4440d 100644
 +        _pip = [[RDPictureInPicture alloc] initWithDelegate:self];
 +    }
 +    [_pip attachLayer:renderer.displayLayer];
++    [_pip setAutoStartAllowed:YES];
 +    __weak RDPictureInPicture* weakPip = _pip;
 +    renderer.displayLayerChangedHandler = ^(AVSampleBufferDisplayLayer* layer) {
 +        [weakPip attachLayer:layer];
@@ -32281,7 +32267,7 @@ index a4c8f34..0f4440d 100644
  }
  
  - (void)edgeSwiped {
-@@ -370,6 +2236,19 @@
+@@ -370,6 +2246,19 @@
  - (void) connectionStarted {
      Log(LOG_I, @"Connection started");
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -32301,7 +32287,7 @@ index a4c8f34..0f4440d 100644
          // Leave the spinner spinning until it's obscured by
          // the first frame of video.
          self->_stageLabel.hidden = YES;
-@@ -378,19 +2257,71 @@
+@@ -378,19 +2267,81 @@
          [self->_streamView showOnScreenControls];
          
          [self->_controllerSupport connectionEstablished];
@@ -32341,6 +32327,11 @@ index a4c8f34..0f4440d 100644
  
  - (void)connectionTerminated:(int)errorCode {
      Log(LOG_I, @"Connection terminated: %d", errorCode);
++#if !TARGET_OS_TV
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [self->_pip setAutoStartAllowed:NO];
++    });
++#endif
 +    // 远程桌面：用着用着断了（不是电脑主动结束）→ 自动重连，不弹失败
 +    if (errorCode != ML_ERROR_GRACEFUL_TERMINATION) {
 +        dispatch_async(dispatch_get_main_queue(), ^{
@@ -32354,7 +32345,12 @@ index a4c8f34..0f4440d 100644
 +                return;
 +            }
 +            if (self->_streamConnected || self->_reconnectUntil > 0) {
++#if !TARGET_OS_TV
++                // 先问电脑：是不是投影仪等别的设备接管了？是就不重连（不然马上又把屏幕抢回去）
++                [self reconnectUnlessTakenOver];
++#else
 +                [self beginAutoReconnect];
++#endif
 +            } else {
 +                // 端口检测会阻塞几秒，放到后台线程
 +                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -32379,7 +32375,7 @@ index a4c8f34..0f4440d 100644
      
      unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
      unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
-@@ -403,8 +2334,8 @@
+@@ -403,8 +2354,8 @@
          NSString* message;
          
          if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
@@ -32390,7 +32386,7 @@ index a4c8f34..0f4440d 100644
          }
          else {
              switch (errorCode) {
-@@ -413,29 +2344,24 @@
+@@ -413,29 +2364,24 @@
                      return;
                      
                  case ML_ERROR_NO_VIDEO_TRAFFIC:
@@ -32428,7 +32424,7 @@ index a4c8f34..0f4440d 100644
                      break;
                      
                  default:
-@@ -450,21 +2376,14 @@
+@@ -450,21 +2396,14 @@
                          errorString = [NSString stringWithFormat:@"%d", errorCode];
                      }
                      
@@ -32453,7 +32449,7 @@ index a4c8f34..0f4440d 100644
      });
  
      [_streamMan stopStream];
-@@ -472,8 +2391,10 @@
+@@ -472,8 +2411,10 @@
  
  - (void) stageStarting:(const char*)stageName {
      Log(LOG_I, @"Starting %s", stageName);
@@ -32465,7 +32461,7 @@ index a4c8f34..0f4440d 100644
          NSString* titleCase = [[[lowerCase substringToIndex:1] uppercaseString] stringByAppendingString:[lowerCase substringFromIndex:1]];
          [self->_stageLabel setText:titleCase];
          [self->_stageLabel sizeToFit];
-@@ -484,33 +2405,365 @@
+@@ -484,33 +2425,395 @@
  - (void) stageComplete:(const char*)stageName {
  }
  
@@ -32514,6 +32510,31 @@ index a4c8f34..0f4440d 100644
 +}
 +
 +// 网络断了：最多自动重连 1 分钟，回到原来的桌面
++#if !TARGET_OS_TV
++- (void)reconnectUnlessTakenOver {
++    __weak StreamFrameViewController* weakSelf = self;
++    [_hostActions checkTakenOver:^(NSString* by) {
++        StreamFrameViewController* s = weakSelf;
++        if (!s || s.navigationController.topViewController != s) return;
++        if (by) {
++            [s endBecauseTakenOverBy:by];
++        } else {
++            [s beginAutoReconnect];
++        }
++    }];
++}
++
++// 被投影仪等别的设备接管：回到主页，提示一下；想再用手机，点电脑重新连接即可（会把屏幕要回来）
++- (void)endBecauseTakenOverBy:(NSString*)by {
++    Log(LOG_I, @"Taken over by %@; not reconnecting", by);
++    UIView* host = self.navigationController.view;
++    [self returnToMainFrame];
++    if (host) {
++        [RDToast showIn:host text:[NSString stringWithFormat:@"「%@」接管了电脑，手机已断开", by] symbol:@"tv"];
++    }
++}
++#endif
++
 +- (void)beginAutoReconnect {
 +    if (_reconnectUntil == 0) {
 +        _reconnectUntil = CACurrentMediaTime() + 60;
@@ -32736,6 +32757,11 @@ index a4c8f34..0f4440d 100644
 +
 +// 连接失败 / 断开：在全屏页面里给出中文原因，可以重试或返回
 +- (void)showConnectionFailure:(NSString*)title message:(NSString*)message {
++#if !TARGET_OS_TV
++    // 没连着电脑就不该有画中画：连接失败时把小窗（如果开着）也收掉
++    [_pip invalidate];
++    _pip = nil;
++#endif
 +    if (_connectingView == nil) {
 +        [self showConnectingView];
 +    }
@@ -32845,7 +32871,7 @@ index a4c8f34..0f4440d 100644
      });
      
      [_streamMan stopStream];
-@@ -520,17 +2773,20 @@
+@@ -520,17 +2823,20 @@
      Log(LOG_I, @"Launch failed: %@", message);
      
      dispatch_async(dispatch_get_main_queue(), ^{
@@ -32874,7 +32900,7 @@ index a4c8f34..0f4440d 100644
      });
  }
  
-@@ -574,10 +2830,10 @@
+@@ -574,10 +2880,10 @@
                  
              case CONN_STATUS_POOR:
                  if (self->_streamConfig.bitRate > 5000) {
@@ -32900,7 +32926,7 @@ index 0dbc0e3..a566164 100644
          return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
      }
 diff --git a/Moonlight.xcodeproj/project.pbxproj b/Moonlight.xcodeproj/project.pbxproj
-index e686ec1..e448138 100644
+index e686ec1..da1877b 100644
 --- a/Moonlight.xcodeproj/project.pbxproj
 +++ b/Moonlight.xcodeproj/project.pbxproj
 @@ -7,6 +7,42 @@
@@ -33167,7 +33193,7 @@ index e686ec1..e448138 100644
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/tvOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.4;
++				MARKETING_VERSION = 1.0.5;
  				MTL_ENABLE_DEBUG_INFO = YES;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -33176,7 +33202,7 @@ index e686ec1..e448138 100644
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/tvOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.4;
++				MARKETING_VERSION = 1.0.5;
  				MTL_ENABLE_DEBUG_INFO = NO;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -33185,7 +33211,7 @@ index e686ec1..e448138 100644
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.4;
++				MARKETING_VERSION = 1.0.5;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
  				PROVISIONING_PROFILE = "";
@@ -33194,7 +33220,7 @@ index e686ec1..e448138 100644
  					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
  				);
 -				MARKETING_VERSION = 9.0.2;
-+				MARKETING_VERSION = 1.0.4;
++				MARKETING_VERSION = 1.0.5;
  				PRODUCT_BUNDLE_IDENTIFIER = "com.moonlight-stream.Moonlight";
  				PRODUCT_NAME = "$(TARGET_NAME)";
  				PROVISIONING_PROFILE = "";

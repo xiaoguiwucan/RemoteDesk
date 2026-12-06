@@ -633,10 +633,11 @@ function registerIpc() {
     return { ok: true, ...ports, message: `全部配好了！手机在外面连接这台电脑的地址：${c.server}:${base}。下一步去“设备与配对”扫码添加手机。` };
   });
 
-  // 扫码添加手机：向风哥远程要一个 3 分钟有效的一次性配对码，和这台电脑的地址一起放进二维码
-  ipcMain.handle('pair:qr', async () => {
+  // 添加设备的链接：向风哥远程要一个 3 分钟有效的一次性配对码，和这台电脑的地址一起放进 remotedesk://add?...
+  // 手机扫二维码拿到它；电视 / 投影仪没有摄像头，由电脑直接推过去
+  async function makeAddLink(deviceName) {
     const passphrase = crypto.randomBytes(6).toString('hex');
-    const r = await apollo('POST', '/api/otp', { passphrase, deviceName: '' });
+    const r = await apollo('POST', '/api/otp', { passphrase, deviceName: deviceName || '' });
     if (!(r.json && r.json.status && r.json.otp)) {
       return { ok: false, message: r.status === 401 || !loadCreds() ? '需要先登录风哥远程管理账号（总览页）' : '风哥远程服务没有响应，稍后再试' };
     }
@@ -652,9 +653,79 @@ function registerIpc() {
     if (lanIp) params.set('l', `${lanIp}:${port}`);
     const wan = relay.phoneAddress(port);
     if (wan) params.set('w', wan);
-    const url = `remotedesk://add?${params.toString()}`;
-    const image = await QRCode.toDataURL(url, { errorCorrectionLevel: 'M', margin: 1, width: 300, color: { dark: '#0b1022', light: '#ffffff' } });
-    return { ok: true, image, expiresAt: Date.now() + 175000, lan: lanIp ? `${lanIp}:${port}` : '', wan };
+    return { ok: true, url: `remotedesk://add?${params.toString()}`, lan: lanIp ? `${lanIp}:${port}` : '', wan };
+  }
+
+  ipcMain.handle('pair:qr', async () => {
+    const link = await makeAddLink('');
+    if (!link.ok) return link;
+    const image = await QRCode.toDataURL(link.url, { errorCorrectionLevel: 'M', margin: 1, width: 300, color: { dark: '#0b1022', light: '#ffffff' } });
+    return { ok: true, image, expiresAt: Date.now() + 175000, lan: link.lan, wan: link.wan };
+  });
+
+  // 电视 / 投影仪（远程桌面 TV）：局域网广播 RDTV? 找到它们，再把添加链接推过去，投影仪上按确认就配好了
+  const TV_PORT = 31688;
+  ipcMain.handle('tv:discover', () => new Promise((resolve) => {
+    const dgram = require('dgram');
+    const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    const found = new Map();
+    sock.on('error', () => {});
+    sock.on('message', (msg, rinfo) => {
+      const s = msg.toString('utf8');
+      if (!s.startsWith('RDTV!')) return;
+      try {
+        const j = JSON.parse(s.slice(5));
+        found.set(rinfo.address, { ip: rinfo.address, port: j.port || TV_PORT, name: j.name || '电视', model: j.model || '' });
+      } catch { /* 不是我们的回复 */ }
+    });
+    sock.bind(0, () => {
+      sock.setBroadcast(true);
+      const targets = new Set(['255.255.255.255']);
+      for (const list of Object.values(os.networkInterfaces())) {
+        for (const a of list || []) {
+          if (a.family !== 'IPv4' || a.internal || !a.netmask) continue;
+          const ip = a.address.split('.').map(Number), m = a.netmask.split('.').map(Number);
+          targets.add(ip.map((v, i) => (v & m[i]) | (~m[i] & 255)).join('.'));
+        }
+      }
+      // 发两轮，防丢包
+      const send = () => { for (const t of targets) sock.send(Buffer.from('RDTV?'), TV_PORT, t, () => {}); };
+      send();
+      setTimeout(send, 400);
+    });
+    setTimeout(() => { try { sock.close(); } catch { /* 已关 */ } resolve([...found.values()]); }, 1500);
+  }));
+
+  function tvRequest(ip, port, method, pathName, body) {
+    return new Promise((resolve) => {
+      const http = require('http');
+      const data = body ? Buffer.from(body, 'utf8') : null;
+      const req = http.request({ host: ip, port, method, path: pathName, timeout: 4000,
+        headers: data ? { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': data.length } : {} }, (res) => {
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { buf += c; });
+        res.on('end', () => { try { resolve(JSON.parse(buf)); } catch { resolve(null); } });
+      });
+      req.on('timeout', () => req.destroy());
+      req.on('error', () => resolve(null));
+      if (data) req.write(data);
+      req.end();
+    });
+  }
+
+  ipcMain.handle('tv:add', async (e, { ip, port, name }) => {
+    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(String(ip))) return { ok: false, message: '地址不对' };
+    const link = await makeAddLink(name || '');
+    if (!link.ok) return link;
+    const r = await tvRequest(ip, port || TV_PORT, 'POST', '/add', link.url);
+    if (!(r && r.ok)) return { ok: false, message: '投影仪没有响应：确认它开着，并且打开过“远程桌面 TV”' };
+    return { ok: true };
+  });
+
+  ipcMain.handle('tv:status', async (e, { ip, port }) => {
+    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(String(ip))) return null;
+    return tvRequest(ip, port || TV_PORT, 'GET', '/status');
   });
 
   ipcMain.handle('files:list', () => ({

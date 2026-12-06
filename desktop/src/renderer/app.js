@@ -50,7 +50,7 @@ function fileIcon(name) {
 function showPage(name) {
   $$('.nav').forEach((b) => b.classList.toggle('active', b.dataset.page === name));
   $$('.page').forEach((p) => p.classList.toggle('active', p.id === `page-${name}`));
-  if (name === 'devices') loadDevices();
+  if (name === 'devices') { loadDevices(); scanTvs(); }
   if (name === 'files') loadFiles();
   if (name === 'settings') loadSettings();
   if (name === 'logs') loadLog();
@@ -331,6 +331,68 @@ const PERM_GROUPS = [
   { label: '转屏 / 分辨率', bits: (1 << 22) },
   { label: '运行命令', bits: (1 << 20) },
 ];
+
+// 电视 / 投影仪：搜索局域网里的“远程桌面 TV”，一键添加
+let tvAdding = false;
+async function scanTvs() {
+  if (tvAdding) return;
+  const list = $('#tvList');
+  const btn = $('#btnTvScan');
+  btn.disabled = true;
+  list.innerHTML = '<div class="tv-empty">正在搜索同一网络里的电视 / 投影仪…</div>';
+  const tvs = await window.rd.tvDiscover();
+  btn.disabled = false;
+  if (!tvs.length) {
+    list.innerHTML = '<div class="tv-empty">没有找到。确认电视 / 投影仪开着、打开过“远程桌面 TV”，并且和电脑在同一个网络（同一个路由器）。</div>';
+    return;
+  }
+  list.innerHTML = '';
+  for (const tv of tvs) {
+    const row = document.createElement('div');
+    row.className = 'tv-row';
+    row.innerHTML = '<div class="tv-row-main"><div class="tv-name"></div><div class="tv-sub"></div></div><button class="btn primary">添加</button>';
+    row.querySelector('.tv-name').textContent = tv.name;
+    row.querySelector('.tv-sub').textContent = `${tv.model ? tv.model + ' · ' : ''}${tv.ip}`;
+    row.querySelector('button').addEventListener('click', () => addTv(tv, row.querySelector('button')));
+    list.appendChild(row);
+  }
+}
+$('#btnTvScan').addEventListener('click', scanTvs);
+
+async function addTv(tv, btn) {
+  const hint = $('#tvHint');
+  const say = (text, cls) => { hint.textContent = text; hint.className = `hint ${cls || ''}`; };
+  tvAdding = true;
+  btn.disabled = true;
+  say(`正在把添加请求发给“${tv.name}”…`);
+  const r = await window.rd.tvAdd(tv.ip, tv.port, tv.name);
+  if (!r.ok) {
+    say(r.message, 'err');
+    btn.disabled = false;
+    tvAdding = false;
+    return;
+  }
+  say(`请看“${tv.name}”的屏幕，用遥控器选“添加”，再按确认键。`);
+  const started = Date.now();
+  let last = '';
+  while (Date.now() - started < 180000) {
+    await new Promise((res) => setTimeout(res, 1000));
+    const s = await window.rd.tvStatus(tv.ip, tv.port);
+    if (!s || s.state === last) continue;
+    last = s.state;
+    if (s.state === 'pairing') say('电视上已确认，正在配对…');
+    else if (s.state === 'ok') {
+      say(`“${tv.name}”添加好了，可以在电视上用遥控器操作这台电脑了。`, 'ok');
+      loadDevices();
+      refreshPairedCount();
+      break;
+    } else if (s.state === 'rejected') { say('电视上选了“不要”，没有添加。', 'err'); break; }
+    else if (s.state === 'failed') { say(`没有添加成功：${s.message}`, 'err'); break; }
+  }
+  if (last === 'waiting' || last === '') say('等了 3 分钟电视上还没确认，可以再点一次“添加”。', 'err');
+  btn.disabled = false;
+  tvAdding = false;
+}
 
 async function loadDevices() {
   const list = $('#deviceList');

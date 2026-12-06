@@ -1,0 +1,54 @@
+diff --git a/src/ControlStream.c b/src/ControlStream.c
+index 2b5182e..f7e4bd9 100644
+--- a/src/ControlStream.c
++++ b/src/ControlStream.c
+@@ -1724,6 +1724,34 @@ bool isControlDataInTransit(void) {
+     return ret;
+ }
+ 
++// 远程桌面（Apollo 扩展，和 iPhone 版相同）：串流中让电脑把虚拟屏改成这个大小（控制包 0x3003）
++int LiSendDisplayResize(uint16_t width, uint16_t height) {
++    uint8_t payload[4] = {
++        (uint8_t)(width & 0xFF), (uint8_t)(width >> 8),
++        (uint8_t)(height & 0xFF), (uint8_t)(height >> 8),
++    };
++
++    if (!IS_SUNSHINE()) {
++        return LI_ERR_UNSUPPORTED;
++    }
++
++    return sendMessageAndForget(0x3003, sizeof(payload), payload,
++                                CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
++}
++
++// 远程桌面（Apollo 扩展）：让电脑把这段 UTF-8 文字粘贴进当前输入框（剪贴板 + Ctrl+V，控制包 0x3004），
++// 中文在 Electron 应用（Claude、DeepSeek）里比逐字输入可靠
++int LiSendPasteText(const char* utf8, unsigned int length) {
++    if (!IS_SUNSHINE()) {
++        return LI_ERR_UNSUPPORTED;
++    }
++    if (length == 0 || length > 4000) {
++        return -1;
++    }
++    return sendMessageAndForget(0x3004, (short)length, utf8,
++                                CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false) ? 0 : -1;
++}
++
+ bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance) {
+     bool ret = false;
+ 
+diff --git a/src/Limelight.h b/src/Limelight.h
+index 5e1bbcd..f09ef51 100644
+--- a/src/Limelight.h
++++ b/src/Limelight.h
+@@ -569,6 +569,10 @@ const char* LiGetStageName(int stage);
+ // This function may only be called between LiStartConnection() and LiStopConnection().
+ bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance);
+ 
++// 远程桌面（Apollo 扩展）
++int LiSendDisplayResize(uint16_t width, uint16_t height);
++int LiSendPasteText(const char* utf8, unsigned int length);
++
+ // This function queues a relative mouse move event to be sent to the remote server.
+ int LiSendMouseMoveEvent(short deltaX, short deltaY);
+ 

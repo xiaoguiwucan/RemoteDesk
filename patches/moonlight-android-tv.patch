@@ -1,0 +1,3699 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index c9cc3e4..5eac32b 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -1,7 +1,7 @@
+ apply plugin: 'com.android.application'
+ 
+ android {
+-    ndkVersion "29.0.14206865"
++    ndkVersion "28.2.13676358"
+ 
+     compileSdk 37
+ 
+@@ -11,11 +11,14 @@ android {
+         minSdk 21
+         targetSdk 36
+ 
+-        versionName "12.2"
+-        versionCode = 315
++        versionName "1.0.5"  // 远程桌面 TV 跟着远程桌面的版本号走（基于 Moonlight 12.2）
++        versionCode = 10005
+ 
+         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
+         ndk.debugSymbolLevel = 'FULL'
++
++        // 远程桌面 TV：投影仪只有 32 位（armeabi-v7a）
++        ndk.abiFilters 'armeabi-v7a'
+     }
+ 
+     flavorDimensions.add("root")
+@@ -49,7 +52,7 @@ android {
+                 }
+             }
+ 
+-            applicationId "com.limelight"
++            applicationId "com.remotedesk.tv"
+             dimension "root"
+             buildConfigField "boolean", "ROOT_BUILD", "false"
+         }
+@@ -81,10 +84,26 @@ android {
+         }
+     }
+ 
++    // 远程桌面 TV：正式版签名。密钥不在仓库里：放 signing.properties 的路径用环境变量 RD_TV_SIGNING 指定，
++    // 没有就用和项目文件夹同级的 tv-signing/signing.properties；都没有时正式版不签名（只能自己再签）
++    def signingFile = file(System.getenv('RD_TV_SIGNING') ?: '../../tv-signing/signing.properties')
++    if (signingFile.exists()) {
++        def sp = new Properties()
++        signingFile.withInputStream { sp.load(it) }
++        signingConfigs {
++            remotedeskTv {
++                storeFile file(sp['storeFile'])
++                storePassword sp['storePassword']
++                keyAlias sp['keyAlias']
++                keyPassword sp['keyPassword']
++            }
++        }
++    }
++
+     buildTypes {
+         debug {
+             applicationIdSuffix ".debug"
+-            resValue "string", "app_label", "Moonlight (Debug)"
++            resValue "string", "app_label", "远程桌面 TV（调试）"
+             resValue "string", "app_label_root", "Moonlight (Root Debug)"
+         }
+         release {
+@@ -118,12 +137,14 @@ android {
+             // is to please change the applicationId before you publish.
+             //
+             // TL;DR: Leave the following line alone!
+-            applicationIdSuffix ".unofficial"
+-            resValue "string", "app_label", "Moonlight"
+-            resValue "string", "app_label_root", "Moonlight (Root)"
++            resValue "string", "app_label", "远程桌面 TV"
++            resValue "string", "app_label_root", "远程桌面 TV (Root)"
+ 
+             minifyEnabled true
+             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
++            if (signingFile.exists()) {
++                signingConfig signingConfigs.remotedeskTv
++            }
+         }
+     }
+ 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index d916899..b1860cc 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -96,6 +96,19 @@
+             <meta-data android:name="WindowManagerPreference:FreeformWindowSize" android:value="system-default" />
+             <meta-data android:name="WindowManagerPreference:FreeformWindowOrientation" android:value="landscape" />
+ 
++        </activity>
++        <activity
++            android:name="com.remotedesk.tv.TvSettingsActivity"
++            android:exported="false"
++            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
++            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection" />
++        <!-- 远程桌面 TV 首页（和 iPhone 版一样的界面），桌面图标从这里进 -->
++        <activity
++            android:name="com.remotedesk.tv.TvHomeActivity"
++            android:exported="true"
++            android:launchMode="singleTask"
++            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
++            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection">
+             <intent-filter>
+                 <action android:name="android.intent.action.MAIN" />
+ 
+@@ -146,7 +159,6 @@
+         <activity
+             android:name=".Game"
+             android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection"
+-            android:noHistory="true"
+             android:supportsPictureInPicture="true"
+             android:resizeableActivity="true"
+             android:enableOnBackInvokedCallback="false"
+@@ -168,6 +180,18 @@
+                 android:value="true" />
+         </activity>
+ 
++        <service
++            android:name="com.remotedesk.tv.TvAccessService"
++            android:label="远程桌面 TV 悬浮入口"
++            android:exported="true"
++            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
++            <intent-filter>
++                <action android:name="android.accessibilityservice.AccessibilityService" />
++            </intent-filter>
++            <meta-data
++                android:name="android.accessibilityservice"
++                android:resource="@xml/tv_access_service" />
++        </service>
+         <service
+             android:name=".discovery.DiscoveryService"
+             android:label="mDNS PC Auto-Discovery Service" />
+diff --git a/app/src/main/java/com/limelight/AppView.java b/app/src/main/java/com/limelight/AppView.java
+index 1337627..9a7cf4f 100644
+--- a/app/src/main/java/com/limelight/AppView.java
++++ b/app/src/main/java/com/limelight/AppView.java
+@@ -373,6 +373,11 @@ public class AppView extends Activity implements AdapterFragmentCallbacks {
+     protected void onResume() {
+         super.onResume();
+ 
++        // 远程桌面 TV：刚才的远程画面还在后台，从桌面点开时直接接回去
++        if (com.remotedesk.tv.TvSession.resume(this)) {
++            return;
++        }
++
+         // Display a decoder crash notification if we've returned after a crash
+         UiHelper.showDecoderCrashDialog(this);
+ 
+diff --git a/app/src/main/java/com/limelight/Game.java b/app/src/main/java/com/limelight/Game.java
+index 8d369b3..e91c009 100644
+--- a/app/src/main/java/com/limelight/Game.java
++++ b/app/src/main/java/com/limelight/Game.java
+@@ -117,7 +117,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+     private SharedPreferences tombstonePrefs;
+ 
+     private NvConnection conn;
++    private com.remotedesk.tv.TvRemote tvRemote;
++    private boolean tvLeaving;  // onPause 时还连着、也不是主动断开：是离开，不是结束
++    private boolean tvBackground;  // 离开了但连接还在，解码器在后台空转
++    private static final long TV_BACKGROUND_LIMIT_MS = 30 * 60 * 1000;  // 后台超过 30 分钟才真正断开
++    private final Runnable tvBackgroundTimeout = () -> {
++        if (tvBackground) {
++            LimeLog.info("TV: background too long, disconnecting");
++            tvBackground = false;
++            com.remotedesk.tv.TvSession.ended();
++            stopConnection();
++            finish();
++        }
++    };
+     private SpinnerDialog spinner;
++    private com.remotedesk.tv.TvConnectingView tvConnecting;  // 远程桌面 TV：和 iPhone 版一样的“正在连接”页面
+     private boolean displayedFailureDialog = false;
+     private boolean connecting = false;
+     private boolean connected = false;
+@@ -212,8 +226,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         setContentView(R.layout.activity_game);
+ 
+         // Start the spinner
+-        spinner = SpinnerDialog.displayDialog(this, getResources().getString(R.string.conn_establishing_title),
+-                getResources().getString(R.string.conn_establishing_msg), true);
++        tvConnecting = new com.remotedesk.tv.TvConnectingView(this, getIntent().getStringExtra(EXTRA_PC_NAME));
++        addContentView(tvConnecting, new android.view.ViewGroup.LayoutParams(-1, -1));
+ 
+         // Read the stream preferences
+         prefConfig = PreferenceConfiguration.readPreferences(this);
+@@ -309,6 +323,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+         appName = Game.this.getIntent().getStringExtra(EXTRA_APP_NAME);
+         pcName = Game.this.getIntent().getStringExtra(EXTRA_PC_NAME);
++        com.remotedesk.tv.TvSession.streamStarted(getIntent(), pcName);
+ 
+         String host = Game.this.getIntent().getStringExtra(EXTRA_HOST);
+         int port = Game.this.getIntent().getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
+@@ -489,6 +504,31 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         controllerHandler = new ControllerHandler(this, conn, this, prefConfig);
+         keyboardTranslator = new KeyboardTranslator();
+ 
++        // 远程桌面 TV：遥控器操作层
++        try {
++            final NvHTTP tvHttp = new NvHTTP(new ComputerDetails.AddressTuple(host, port), httpsPort, uniqueId, serverCert,
++                    PlatformBinding.getCryptoProvider(this));
++            tvRemote = new com.remotedesk.tv.TvRemote(new com.remotedesk.tv.TvRemote.Host() {
++                @Override public NvConnection connection() { return connected ? conn : null; }
++                @Override public NvHTTP http() { return tvHttp; }
++                @Override public Activity activity() { return Game.this; }
++                @Override public View streamView() { return streamView; }
++                @Override public int streamWidth() { return prefConfig.width; }
++                @Override public int streamHeight() { return prefConfig.height; }
++                @Override public void disconnect() { finish(); }
++                @Override public void stepAside() {
++                    // 手机连上来接管了：投影仪退到悬浮窗待命（和按主页键离开一样，连接留着）
++                    com.remotedesk.tv.TvSession.setNote("手机正在使用电脑");
++                    Intent home = new Intent(Intent.ACTION_MAIN);
++                    home.addCategory(Intent.CATEGORY_HOME);
++                    home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++                    startActivity(home);
++                }
++            });
++        } catch (Exception e) {
++            LimeLog.warning("TV remote unavailable: " + e);
++        }
++
+         InputManager inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+         inputManager.registerInputDeviceListener(keyboardTranslator, null);
+ 
+@@ -520,6 +560,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         }
+ 
+         if (!decoderRenderer.isAvcSupported()) {
++            if (tvConnecting != null) {
++                tvConnecting.dismiss();
++                tvConnecting = null;
++            }
+             if (spinner != null) {
+                 spinner.dismiss();
+                 spinner = null;
+@@ -1060,8 +1104,31 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         inputCaptureProvider.destroy();
+     }
+ 
++    @Override
++    protected void onResume() {
++        super.onResume();
++        com.remotedesk.tv.TvSession.setForeground(true);
++    }
++
+     @Override
+     protected void onPause() {
++        com.remotedesk.tv.TvSession.setForeground(false);
++        // 画面区域销毁时 Moonlight 会先把 connected 置为 false，所以在这里就记下“是不是离开”
++        tvLeaving = !isFinishing() && connected;
++        // 远程桌面 TV：离开前截一张电脑画面，放在悬浮入口里
++        if (!isFinishing() && connected && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && streamView != null
++                && streamView.getHolder().getSurface().isValid()) {
++            try {
++                final android.graphics.Bitmap shot = android.graphics.Bitmap.createBitmap(416, 234, android.graphics.Bitmap.Config.ARGB_8888);
++                android.view.PixelCopy.request(streamView, shot, result -> {
++                    if (result == android.view.PixelCopy.SUCCESS) {
++                        com.remotedesk.tv.TvSession.setThumbnail(shot);
++                    }
++                }, new android.os.Handler(android.os.Looper.getMainLooper()));
++            } catch (Exception e) {
++                LimeLog.warning("TV thumbnail failed: " + e);
++            }
++        }
+         if (isFinishing()) {
+             // Stop any further input device notifications before we lose focus (and pointer capture)
+             if (controllerHandler != null) {
+@@ -1079,6 +1146,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+     protected void onStop() {
+         super.onStop();
+ 
++        // 远程桌面 TV：没主动断开、只是离开了（主页键、去别的应用），电脑上的会话留着，投影仪上留悬浮入口
++        LimeLog.info("TV onStop leaving=" + tvLeaving + " background=" + tvBackground + " finishing=" + isFinishing());
++        if (tvBackground && !isFinishing()) {
++            // 连接还在后台跑着：不断开、不结束，留悬浮入口
++            com.remotedesk.tv.TvSession.leftStream(null);
++            streamView.removeCallbacks(tvBackgroundTimeout);
++            streamView.postDelayed(tvBackgroundTimeout, TV_BACKGROUND_LIMIT_MS);
++            return;
++        }
++        if (tvLeaving && !isFinishing()) {
++            com.remotedesk.tv.TvSession.leftStream(null);
++        } else {
++            com.remotedesk.tv.TvSession.ended();
++        }
++
+         SpinnerDialog.closeDialogs(this);
+         Dialog.closeDialogs();
+ 
+@@ -1326,6 +1408,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+     @Override
+     public boolean handleKeyDown(KeyEvent event) {
++        if (tvConnecting != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
++            // 正在连接时按返回：取消
++            finish();
++            return true;
++        }
++        if (tvRemote != null && connected && tvRemote.onKeyDown(event)) {
++            return true;
++        }
+         // Pass-through virtual navigation keys
+         if ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
+             return false;
+@@ -1408,6 +1498,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+     @Override
+     public boolean handleKeyUp(KeyEvent event) {
++        if (tvRemote != null && connected && tvRemote.onKeyUp(event)) {
++            return true;
++        }
+         // Pass-through virtual navigation keys
+         if ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
+             return false;
+@@ -2214,6 +2307,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         runOnUiThread(new Runnable() {
+             @Override
+             public void run() {
++                if (tvConnecting != null) {
++                    tvConnecting.setStage(stage);
++                }
+                 if (spinner != null) {
+                     spinner.setMessage(getResources().getString(R.string.conn_starting) + " " + stage);
+                 }
+@@ -2226,6 +2322,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+     }
+ 
+     private void stopConnection() {
++        if (tvRemote != null) {
++            tvRemote.stop();
++        }
+         if (connecting || connected) {
+             connecting = connected = false;
+             updatePipAutoEnter();
+@@ -2257,6 +2356,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         runOnUiThread(new Runnable() {
+             @Override
+             public void run() {
++                if (tvConnecting != null) {
++                    tvConnecting.dismiss();
++                    tvConnecting = null;
++                }
+                 if (spinner != null) {
+                     spinner.dismiss();
+                     spinner = null;
+@@ -2290,6 +2393,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+ 
+     @Override
+     public void connectionTerminated(final int errorCode) {
++        if (tvBackground) {
++            // 后台时电脑那边断了：悬浮入口撤掉，静静结束
++            tvBackground = false;
++            com.remotedesk.tv.TvSession.ended();
++            runOnUiThread(this::finish);
++        }
+         // Perform a connection test if the failure could be due to a blocked port
+         // This does network I/O, so don't do it on the main thread.
+         final int portFlags = MoonBridge.getPortFlagsFromTerminationErrorCode(errorCode);
+@@ -2406,6 +2515,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+         runOnUiThread(new Runnable() {
+             @Override
+             public void run() {
++                if (tvConnecting != null) {
++                    tvConnecting.dismiss();
++                    tvConnecting = null;
++                }
+                 if (spinner != null) {
+                     spinner.dismiss();
+                     spinner = null;
+@@ -2415,6 +2528,23 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+                 connecting = false;
+                 updatePipAutoEnter();
+ 
++                // 远程桌面 TV：接回电脑上的旧会话时，电脑的虚拟屏还是上次的大小。
++                // 按这次的分辨率改一下（大小本来就对时电脑那边什么也不做）
++                final int tvW = prefConfig.width, tvH = prefConfig.height;
++                Runnable resize = () -> {
++                    int r = conn.sendDisplayResize(tvW, tvH);
++                    LimeLog.info("TV: display resize " + tvW + "x" + tvH + " -> " + r);
++                };
++                if (tvRemote != null) {
++                    tvRemote.takeOver(resize);  // 谁主动连就按谁的：别的设备断开
++                } else {
++                    new Thread(resize).start();
++                }
++
++                if (tvRemote != null) {
++                    tvRemote.start();
++                }
++
+                 // Hide the mouse cursor now after a short delay.
+                 // Doing it before dismissing the spinner seems to be undone
+                 // when the spinner gets displayed. On Android Q, even now
+@@ -2508,12 +2638,40 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+             throw new IllegalStateException("Surface changed before creation!");
+         }
+ 
++        if (tvBackground) {
++            // 远程桌面 TV：从后台回来，把画面接回屏幕
++            tvBackground = false;
++            streamView.removeCallbacks(tvBackgroundTimeout);
++            if (decoderRenderer.leaveBackground(holder)) {
++                com.limelight.binding.audio.AndroidAudioRenderer.tvMuted = false;
++                // 离开期间可能有别的设备（手机）把电脑屏幕改成了它的大小：回来就改回投影仪的
++                final int tvW = prefConfig.width, tvH = prefConfig.height;
++                Runnable resize = () -> LimeLog.info("TV: display resize on return -> " + conn.sendDisplayResize(tvW, tvH));
++                if (tvRemote != null) {
++                    tvRemote.takeOver(resize);  // 回到全屏：手机断开
++                } else {
++                    new Thread(resize).start();
++                }
++                com.remotedesk.tv.TvSession.returned();
++                if (tvRemote != null) {
++                    tvRemote.start();
++                }
++                LimeLog.info("TV: stream back from background");
++            } else {
++                // 接不回来：按原来的方式结束，悬浮入口那边会重新连
++                stopConnection();
++                finish();
++            }
++            return;
++        }
++
+         if (!attemptedConnection) {
+             attemptedConnection = true;
+ 
+             // Update GameManager state to indicate we're "loading" while connecting
+             UiHelper.notifyStreamConnecting(Game.this);
+ 
++            com.limelight.binding.audio.AndroidAudioRenderer.tvMuted = false;
+             decoderRenderer.setRenderTarget(holder);
+             conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
+                     decoderRenderer, Game.this);
+@@ -2567,6 +2725,18 @@ public class Game extends Activity implements SurfaceHolder.Callback,
+             throw new IllegalStateException("Surface destroyed before creation!");
+         }
+ 
++        if (attemptedConnection && tvLeaving && connected && !isFinishing()
++                && decoderRenderer.enterBackground(prefConfig.width, prefConfig.height)) {
++            // 远程桌面 TV：只是离开，连接留着，回来不用重新连
++            tvBackground = true;
++            com.limelight.binding.audio.AndroidAudioRenderer.tvMuted = true;
++            if (tvRemote != null) {
++                tvRemote.stop();
++            }
++            LimeLog.info("TV: stream kept in background");
++            return;
++        }
++
+         if (attemptedConnection) {
+             // Let the decoder know immediately that the surface is gone
+             decoderRenderer.prepareForStop();
+diff --git a/app/src/main/java/com/limelight/PcView.java b/app/src/main/java/com/limelight/PcView.java
+index 4ec6094..b011ced 100644
+--- a/app/src/main/java/com/limelight/PcView.java
++++ b/app/src/main/java/com/limelight/PcView.java
+@@ -64,6 +64,7 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
+     private PcGridAdapter pcGridAdapter;
+     private ShortcutHelper shortcutHelper;
+     private ComputerManagerService.ComputerManagerBinder managerBinder;
++    private boolean tvAddPending;  // 远程桌面 TV：电脑端推过来的“添加投影仪”正在处理
+     private boolean freezeUpdates, runningPolling, inForeground, completeOnCreateCalled;
+     private final ServiceConnection serviceConnection = new ServiceConnection() {
+         public void onServiceConnected(ComponentName className, IBinder binder) {
+@@ -227,6 +228,37 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
+             LimeLog.info("Cached GL Renderer: " + glPrefs.glRenderer);
+             completeOnCreate();
+         }
++
++        // 远程桌面 TV：等电脑端来发现、添加这台投影仪
++        com.remotedesk.tv.TvPairServer.start(this);
++        handleTvAdd(getIntent());
++    }
++
++    @Override
++    protected void onNewIntent(Intent intent) {
++        super.onNewIntent(intent);
++        setIntent(intent);
++        handleTvAdd(intent);
++    }
++
++    /** 电脑端“添加投影仪”：确认后用一次性配对码自动配对，成功就直接进这台电脑的程序列表 */
++    private void handleTvAdd(Intent intent) {
++        String url = intent != null ? intent.getStringExtra(com.remotedesk.tv.TvPairServer.EXTRA_ADD_URL) : null;
++        if (url == null) {
++            return;
++        }
++        intent.removeExtra(com.remotedesk.tv.TvPairServer.EXTRA_ADD_URL);
++        tvAddPending = true;
++        com.remotedesk.tv.TvAddFlow.start(this, url, () -> managerBinder,
++                computer -> {
++                    tvAddPending = false;
++                    doAppList(computer, true, false);
++                },
++                () -> stopComputerUpdates(true),
++                () -> {
++                    tvAddPending = false;
++                    startComputerUpdates();
++                });
+     }
+ 
+     private void completeOnCreate() {
+@@ -303,6 +335,11 @@ public class PcView extends Activity implements AdapterFragmentCallbacks {
+     protected void onResume() {
+         super.onResume();
+ 
++        // 远程桌面 TV：刚才的远程画面还在后台，从桌面点开时直接接回去
++        if (!tvAddPending && com.remotedesk.tv.TvSession.resume(this)) {
++            return;
++        }
++
+         // Display a decoder crash notification if we've returned after a crash
+         UiHelper.showDecoderCrashDialog(this);
+ 
+diff --git a/app/src/main/java/com/limelight/binding/audio/AndroidAudioRenderer.java b/app/src/main/java/com/limelight/binding/audio/AndroidAudioRenderer.java
+index dc25cc8..be05002 100644
+--- a/app/src/main/java/com/limelight/binding/audio/AndroidAudioRenderer.java
++++ b/app/src/main/java/com/limelight/binding/audio/AndroidAudioRenderer.java
+@@ -185,8 +185,13 @@ public class AndroidAudioRenderer implements AudioRenderer {
+         return 0;
+     }
+ 
++    public static volatile boolean tvMuted;  // 远程桌面 TV：画面在后台时不出声
++
+     @Override
+     public void playDecodedAudio(short[] audioData) {
++        if (tvMuted) {
++            return;
++        }
+         // Only queue up to 40 ms of pending audio data in addition to what AudioTrack is buffering for us.
+         if (MoonBridge.getPendingAudioDuration() < 40) {
+             // This will block until the write is completed. That can cause a backlog
+diff --git a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java b/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
+index 5d4e44e..43210ea 100644
+--- a/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
++++ b/app/src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java
+@@ -273,6 +273,43 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
+         this.renderTarget = renderTarget;
+     }
+ 
++    // 远程桌面 TV：离开画面时连接不断，解码器接着解（参考帧一直是新的），只是不显示
++    private volatile boolean backgroundMode;
++    private android.graphics.SurfaceTexture backgroundTexture;
++    private android.view.Surface backgroundSurface;
++
++    /** 画面区域要被销毁了：把输出换到一块看不见的画布上。失败就返回 false（照原来的方式断开） */
++    public boolean enterBackground(int width, int height) {
++        if (videoDecoder == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false;
++        try {
++            if (backgroundSurface == null) {
++                backgroundTexture = new android.graphics.SurfaceTexture(0);
++                backgroundTexture.setDefaultBufferSize(width, height);
++                backgroundSurface = new android.view.Surface(backgroundTexture);
++            }
++            backgroundMode = true;
++            videoDecoder.setOutputSurface(backgroundSurface);
++            return true;
++        } catch (Exception e) {
++            LimeLog.warning("TV: setOutputSurface(background) failed: " + e);
++            backgroundMode = false;
++            return false;
++        }
++    }
++
++    /** 回到画面：输出换回新的画面区域 */
++    public boolean leaveBackground(SurfaceHolder holder) {
++        renderTarget = holder;
++        try {
++            videoDecoder.setOutputSurface(holder.getSurface());
++            backgroundMode = false;
++            return true;
++        } catch (Exception e) {
++            LimeLog.warning("TV: setOutputSurface(foreground) failed: " + e);
++            return false;
++        }
++    }
++
+     public MediaCodecDecoderRenderer(Activity activity, PreferenceConfiguration prefs,
+                                      CrashListener crashListener, int consecutiveCrashCount,
+                                      boolean meteredData, boolean requestedHdr,
+@@ -964,7 +1001,10 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
+             // by holding onto them for too long. This also ensures we will have that 1 extra
+             // frame of buffer to smooth over network/rendering jitter.
+             Integer nextOutputBuffer = outputBufferQueue.poll();
+-            if (nextOutputBuffer != null) {
++            if (nextOutputBuffer != null && backgroundMode) {
++                try { videoDecoder.releaseOutputBuffer(nextOutputBuffer, false); } catch (IllegalStateException ignored) { }
++            }
++            else if (nextOutputBuffer != null) {
+                 try {
+                     videoDecoder.releaseOutputBuffer(nextOutputBuffer, frameTimeNanos);
+ 
+@@ -1021,6 +1061,11 @@ public class MediaCodecDecoderRenderer extends VideoDecoderRenderer implements C
+                     try {
+                         // Try to output a frame
+                         int outIndex = videoDecoder.dequeueOutputBuffer(info, 50000);
++                        if (outIndex >= 0 && backgroundMode) {
++                            // 后台：解完直接丢掉，不显示
++                            videoDecoder.releaseOutputBuffer(outIndex, false);
++                            continue;
++                        }
+                         if (outIndex >= 0) {
+                             long presentationTimeUs = info.presentationTimeUs;
+                             int lastIndex = outIndex;
+diff --git a/app/src/main/java/com/limelight/nvstream/NvConnection.java b/app/src/main/java/com/limelight/nvstream/NvConnection.java
+index f29563f..cb16856 100644
+--- a/app/src/main/java/com/limelight/nvstream/NvConnection.java
++++ b/app/src/main/java/com/limelight/nvstream/NvConnection.java
+@@ -579,6 +579,22 @@ public class NvConnection {
+         MoonBridge.sendControllerBatteryEvent(controllerNumber, batteryState, batteryPercentage);
+     }
+ 
++    /** 远程桌面：让电脑把虚拟屏改成这个大小（接回旧会话时分辨率不对就靠它） */
++    public int sendDisplayResize(int width, int height) {
++        if (!isMonkey) {
++            return MoonBridge.sendDisplayResize(width, height);
++        }
++        return -1;
++    }
++
++    /** 远程桌面：把文字粘贴进电脑当前输入框；电脑不支持时返回非 0，调用方改用逐字输入 */
++    public int sendPasteText(final String text) {
++        if (!isMonkey) {
++            return MoonBridge.sendPasteText(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
++        }
++        return -1;
++    }
++
+     public void sendUtf8Text(final String text) {
+         if (!isMonkey) {
+             MoonBridge.sendUtf8Text(text);
+diff --git a/app/src/main/java/com/limelight/nvstream/http/NvHTTP.java b/app/src/main/java/com/limelight/nvstream/http/NvHTTP.java
+index ccf1921..0c333bf 100644
+--- a/app/src/main/java/com/limelight/nvstream/http/NvHTTP.java
++++ b/app/src/main/java/com/limelight/nvstream/http/NvHTTP.java
+@@ -419,6 +419,28 @@ public class NvHTTP {
+                 .build();
+     }
+ 
++    // 远程桌面：调用电脑端的扩展接口 /actions/<path>（窗口列表、控件位置、切换窗口……），返回回复的文本（多为 JSON）
++    public String remoteDeskAction(String method, String path, String query) throws IOException {
++        HttpUrl.Builder b = getHttpsUrl(true).newBuilder().addPathSegment("actions").addPathSegment(path);
++        if (query != null) {
++            b.query(query);
++        }
++        b.addQueryParameter("uniqueid", uniqueId).addQueryParameter("uuid", UUID.randomUUID().toString());
++        Request.Builder rb = new Request.Builder().url(b.build());
++        if ("POST".equals(method)) {
++            rb.post(okhttp3.RequestBody.create(new byte[0], null));
++        } else {
++            rb.get();
++        }
++        try (Response r = performAndroidTlsHack(httpClientLongConnectTimeout).newCall(rb.build()).execute()) {
++            ResponseBody body = r.body();
++            if (!r.isSuccessful()) {
++                throw new HostHttpResponseException(r.code(), r.message());
++            }
++            return body != null ? body.string() : "";
++        }
++    }
++
+     private ResponseBody openHttpConnection(OkHttpClient client, HttpUrl baseUrl, String path) throws IOException {
+         return openHttpConnection(client, baseUrl, path, null);
+     }
+diff --git a/app/src/main/java/com/limelight/nvstream/http/PairingManager.java b/app/src/main/java/com/limelight/nvstream/http/PairingManager.java
+index 65994b6..40bd30f 100644
+--- a/app/src/main/java/com/limelight/nvstream/http/PairingManager.java
++++ b/app/src/main/java/com/limelight/nvstream/http/PairingManager.java
+@@ -182,7 +182,29 @@ public class PairingManager {
+         return serverCert;
+     }
+     
++    // 远程桌面：电脑端给的一次性配对码（Apollo OTP），有它就不用在电脑上输 PIN
++    private String otpPin, otpPassphrase;
++
++    public void setOtp(String pin, String passphrase) {
++        otpPin = pin;
++        otpPassphrase = passphrase;
++    }
++
++    // Apollo 的一次性配对校验：SHA256(配对码 + 盐的大写十六进制 + 口令)，结果也是大写十六进制
++    private String otpAuth(byte[] salt) {
++        try {
++            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
++            byte[] d = md.digest((otpPin + bytesToHex(salt) + otpPassphrase).getBytes(java.nio.charset.StandardCharsets.UTF_8));
++            return bytesToHex(d);
++        } catch (java.security.NoSuchAlgorithmException e) {
++            throw new RuntimeException(e);
++        }
++    }
++
+     public PairState pair(String serverInfo, String pin) throws IOException, XmlPullParserException {
++        if (otpPin != null && !otpPin.isEmpty()) {
++            pin = otpPin;
++        }
+         PairingHashAlgorithm hashAlgo;
+ 
+         int serverMajorVersion = http.getServerMajorVersion(serverInfo);
+@@ -205,7 +227,8 @@ public class PairingManager {
+         // Send the salt and get the server cert. This doesn't have a read timeout
+         // because the user must enter the PIN before the server responds
+         String getCert = http.executePairingCommand("phrase=getservercert&salt="+
+-                bytesToHex(salt)+"&clientcert="+bytesToHex(pemCertBytes),
++                bytesToHex(salt)+"&clientcert="+bytesToHex(pemCertBytes)+
++                (otpPin != null && !otpPin.isEmpty() ? "&otpauth=" + otpAuth(salt) : ""),
+                 false);
+         if (!NvHTTP.getXmlString(getCert, "paired", true).equals("1")) {
+             return PairState.FAILED;
+diff --git a/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java b/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java
+index 0dcafff..aedb639 100644
+--- a/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java
++++ b/app/src/main/java/com/limelight/nvstream/jni/MoonBridge.java
+@@ -391,6 +391,11 @@ public class MoonBridge {
+ 
+     public static native void sendUtf8Text(String text);
+ 
++    // 远程桌面（Apollo 扩展）：改电脑虚拟屏大小；把文字粘贴进电脑当前输入框
++    public static native int sendDisplayResize(int width, int height);
++
++    public static native int sendPasteText(byte[] utf8);
++
+     public static native String getStageName(int stage);
+ 
+     public static native String findExternalAddressIP4(String stunHostName, int stunPort);
+diff --git a/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java b/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
+index 8ed01e3..93cd152 100644
+--- a/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
++++ b/app/src/main/java/com/limelight/preferences/PreferenceConfiguration.java
+@@ -69,7 +69,7 @@ public class PreferenceConfiguration {
+     private static final String GAMEPAD_MOTION_SENSORS_PREF_STRING = "checkbox_gamepad_motion_sensors";
+     private static final String GAMEPAD_MOTION_FALLBACK_PREF_STRING = "checkbox_gamepad_motion_fallback";
+ 
+-    static final String DEFAULT_RESOLUTION = "1280x720";
++    static final String DEFAULT_RESOLUTION = "1920x1080";  // 远程桌面 TV：投影仪是 1080p
+     static final String DEFAULT_FPS = "60";
+     private static final boolean DEFAULT_STRETCH = false;
+     private static final boolean DEFAULT_SOPS = true;
+diff --git a/app/src/main/java/com/remotedesk/tv/TvAccessService.java b/app/src/main/java/com/remotedesk/tv/TvAccessService.java
+new file mode 100644
+index 0000000..77989b5
+--- /dev/null
++++ b/app/src/main/java/com/remotedesk/tv/TvAccessService.java
+@@ -0,0 +1,191 @@
++package com.remotedesk.tv;
++
++import android.accessibilityservice.AccessibilityService;
++import android.content.Context;
++import android.graphics.Bitmap;
++import android.graphics.Color;
++import android.graphics.PixelFormat;
++import android.graphics.drawable.GradientDrawable;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.KeyEvent;
++import android.view.View;
++import android.view.WindowManager;
++import android.view.accessibility.AccessibilityEvent;
++import android.widget.ImageView;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++
++import com.limelight.LimeLog;
++
++/**
++ * 悬浮入口：远程画面在后台时，在投影画面右上角留一个小窗（电脑画面缩略图 + 怎么回去）。
++ * 双击遥控器主页键回到远程画面。
++ *
++ * 用的是无障碍服务：这台投影仪没有“悬浮窗权限”设置页，无障碍服务自带悬浮层，还能收到主页键。
++ */
++public class TvAccessService extends AccessibilityService implements TvSession.Listener {
++
++    private static final long DOUBLE_PRESS_MS = 450;
++
++    private WindowManager wm;
++    private LinearLayout badge;
++    private ImageView thumb;
++    private final android.os.Handler handler = new android.os.Handler(android.os.Looper.getMainLooper());
++    private boolean pendingSingle, doublePressed;
++    private final Runnable singleHome = () -> {
++        pendingSingle = false;
++        goHome();
++    };
++
++    private void goHome() {
++        try {
++            android.content.Intent home = new android.content.Intent(android.content.Intent.ACTION_MAIN);
++            home.addCategory(android.content.Intent.CATEGORY_HOME);
++            home.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
++            startActivity(home);
++        } catch (Exception ex) {
++            performGlobalAction(GLOBAL_ACTION_HOME);
++        }
++    }
++
++    @Override
++    protected void onServiceConnected() {
++        super.onServiceConnected();
++        wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
++        LimeLog.info("TV float service connected");
++        TvPairServer.start(this);
++        TvSession.setListener(this);
++    }
++
++    @Override
++    public void onDestroy() {
++        TvSession.setListener(null);
++        hideBadge();
++        super.onDestroy();
++    }
++
++    @Override
++    public void onAccessibilityEvent(AccessibilityEvent event) { }
++
++    @Override
++    public void onInterrupt() { }
++
++    @Override
++    protected boolean onKeyEvent(KeyEvent e) {
++        if (e.getKeyCode() != KeyEvent.KEYCODE_HOME) return false;
++        LimeLog.info("TV float HOME action=" + e.getAction() + " repeat=" + e.getRepeatCount() + " away=" + TvSession.isAway());
++        if (TvSession.isForeground()) {
++            // 正在看远程画面时按主页键：也由这里直接打开桌面。系统自己处理主页键的话，
++            // 之后 5 秒内不许应用弹回前台，双击回来就要干等
++            if (e.getAction() == KeyEvent.ACTION_UP) goHome();
++            return true;
++        }
++        if (!TvSession.isAway()) return false;
++        // 远程画面在后台时，主页键都先由这里接住：系统一收到主页键，5 秒内就不许应用把界面弹到前台，
++        // 双击就回不去了。单击：等 0.45 秒没有第二下，再替用户执行“回桌面”。
++        if (e.getAction() == KeyEvent.ACTION_DOWN) {
++            if (e.getRepeatCount() == 0 && pendingSingle) {
++                handler.removeCallbacks(singleHome);
++                pendingSingle = false;
++                doublePressed = true;
++            }
++            return true;
++        }
++        if (e.getAction() == KeyEvent.ACTION_UP) {
++            if (doublePressed) {
++                doublePressed = false;
++                TvSession.resume(this);
++            } else {
++                pendingSingle = true;
++                handler.postDelayed(singleHome, DOUBLE_PRESS_MS);
++            }
++        }
++        return true;
++    }
++
++    @Override
++    public void onAwayChanged(boolean away) {
++        LimeLog.info("TV float away=" + away);
++        if (away) showBadge(); else hideBadge();
++    }
++
++    private int dp(float v) {
++        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
++    }
++
++    private void showBadge() {
++        if (wm == null) return;
++        if (badge == null) {
++            badge = new LinearLayout(this);
++            badge.setOrientation(LinearLayout.VERTICAL);
++            badge.setPadding(dp(8), dp(8), dp(8), dp(10));
++            GradientDrawable bg = new GradientDrawable();
++            bg.setColor(0xE61C1C1E);
++            bg.setCornerRadius(dp(16));
++            bg.setStroke(dp(1), 0x33FFFFFF);
++            badge.setBackground(bg);
++
++            thumb = new ImageView(this);
++            thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
++            thumb.setClipToOutline(true);
++            GradientDrawable tb = new GradientDrawable();
++            tb.setColor(0xFF000000);
++            tb.setCornerRadius(dp(10));
++            thumb.setBackground(tb);
++            badge.addView(thumb, new LinearLayout.LayoutParams(dp(208), dp(117)));
++
++            TextView title = new TextView(this);
++            title.setTextColor(Color.WHITE);
++            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
++            title.getPaint().setFakeBoldText(true);
++            title.setPadding(dp(4), dp(8), dp(4), 0);
++            title.setTag("title");
++            badge.addView(title);
++
++            TextView how = new TextView(this);
++            how.setText("双击主页键回到电脑");
++            how.setTag("how");
++            how.setTextColor(0xB3FFFFFF);
++            how.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
++            how.setPadding(dp(4), dp(2), dp(4), 0);
++            badge.addView(how);
++
++            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
++                    WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
++                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
++                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
++                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
++                    PixelFormat.TRANSLUCENT);
++            lp.gravity = Gravity.TOP | Gravity.END;
++            lp.x = dp(24);
++            lp.y = dp(24);
++            try {
++                wm.addView(badge, lp);
++            } catch (Exception ex) {
++                LimeLog.warning("TV float badge failed: " + ex);
++                badge = null;
++                return;
++            }
++        }
++        TextView title = badge.findViewWithTag("title");
++        String name = TvSession.pcName();
++        String note = TvSession.note();
++        title.setText(!note.isEmpty() ? note : name.isEmpty() ? "远程桌面在后台" : "远程桌面 · " + name);
++        Bitmap b = TvSession.thumbnail();
++        if (b != null) {
++            thumb.setImageBitmap(b);
++            thumb.setVisibility(View.VISIBLE);
++        } else {
++            thumb.setVisibility(View.GONE);
++        }
++    }
++
++    private void hideBadge() {
++        if (badge != null && wm != null) {
++            try { wm.removeView(badge); } catch (Exception ignored) { }
++        }
++        badge = null;
++        thumb = null;
++    }
++}
+diff --git a/app/src/main/java/com/remotedesk/tv/TvAddFlow.java b/app/src/main/java/com/remotedesk/tv/TvAddFlow.java
+new file mode 100644
+index 0000000..2ba4152
+--- /dev/null
++++ b/app/src/main/java/com/remotedesk/tv/TvAddFlow.java
+@@ -0,0 +1,131 @@
++package com.remotedesk.tv;
++
++import android.app.Activity;
++import android.net.Uri;
++import android.widget.Toast;
++
++import com.limelight.LimeLog;
++import com.limelight.binding.PlatformBinding;
++import com.limelight.computers.ComputerManagerService;
++import com.limelight.nvstream.http.ComputerDetails;
++import com.limelight.nvstream.http.NvHTTP;
++import com.limelight.nvstream.http.PairingManager;
++import com.limelight.nvstream.http.PairingManager.PairState;
++import com.limelight.utils.ServerHelper;
++
++import java.util.function.Consumer;
++import java.util.function.Supplier;
++
++/**
++ * 电脑端推过来的“添加这台投影仪”：先在投影仪上确认，再用链接里的一次性配对码自动配对（和 iPhone 扫码添加一样）。
++ * 链接格式：remotedesk://add?v=1&n=电脑名&p=配对码&k=口令&l=局域网地址:端口&w=外网地址:端口
++ */
++public final class TvAddFlow {
++
++    private TvAddFlow() { }
++
++    public static void start(Activity a, String url,
++                             Supplier<ComputerManagerService.ComputerManagerBinder> binder,
++                             Consumer<ComputerDetails> onPaired,
++                             Runnable stopUpdates, Runnable onFailed) {
++        Uri u = Uri.parse(url);
++        final String name = nz(u.getQueryParameter("n"), "电脑");
++        final String pin = u.getQueryParameter("p");
++        final String pass = u.getQueryParameter("k");
++        final String lan = u.getQueryParameter("l");
++        final String wan = u.getQueryParameter("w");
++        if (pin == null || pass == null || (lan == null && wan == null)) {
++            TvPairServer.setStatus("failed", "添加链接不完整");
++            onFailed.run();
++            return;
++        }
++
++        new TvDialog(a)
++                .title("添加电脑「" + name + "」")
++                .message("这台电脑想添加这台投影仪。添加后，就能用遥控器操作这台电脑了。")
++                .button("不要", false, () -> {
++                    TvPairServer.setStatus("rejected", "投影仪上选了“不要”");
++                    onFailed.run();
++                })
++                .button("添加", true, () -> pair(a, name, pin, pass, lan, wan, binder, onPaired, stopUpdates, onFailed))
++                .cancelable(false)
++                .showIt();
++    }
++
++    private static void pair(Activity a, String name, String pin, String pass, String lan, String wan,
++                             Supplier<ComputerManagerService.ComputerManagerBinder> binder,
++                             Consumer<ComputerDetails> onPaired, Runnable stopUpdates, Runnable onFailed) {
++        TvPairServer.setStatus("pairing", "正在配对");
++        TvDialog progress = new TvDialog(a)
++                .title("正在添加「" + name + "」")
++                .message("正在连接电脑并配对，几秒钟就好……")
++                .cancelable(false)
++                .showIt();
++
++        new Thread(() -> {
++            String error = null;
++            ComputerDetails computer = null;
++            try {
++                ComputerManagerService.ComputerManagerBinder b = null;
++                for (int i = 0; i < 100 && (b = binder.get()) == null; i++) Thread.sleep(100);
++                if (b == null) throw new IllegalStateException("后台服务还没准备好，再试一次");
++                stopUpdates.run();
++
++                // 先试局域网地址，再试外网地址
++                for (String addr : new String[]{lan, wan}) {
++                    if (addr == null || addr.isEmpty()) continue;
++                    int c = addr.lastIndexOf(':');
++                    String host = c > 0 ? addr.substring(0, c) : addr;
++                    int port = c > 0 ? Integer.parseInt(addr.substring(c + 1)) : NvHTTP.DEFAULT_HTTP_PORT;
++                    ComputerDetails details = new ComputerDetails();
++                    details.manualAddress = new ComputerDetails.AddressTuple(host, port);
++                    if (b.addComputerBlocking(details)) {
++                        computer = b.getComputer(details.uuid);
++                        break;
++                    }
++                }
++                if (computer == null) throw new IllegalStateException("连不上电脑（" + nz(lan, wan) + "），确认电脑和投影仪在同一个网络");
++
++                NvHTTP http = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer), computer.httpsPort,
++                        b.getUniqueId(), computer.serverCert, PlatformBinding.getCryptoProvider(a));
++                if (http.getPairState() != PairState.PAIRED) {
++                    PairingManager pm = http.getPairingManager();
++                    pm.setOtp(pin, pass);
++                    PairState st = pm.pair(http.getServerInfo(true), pin);
++                    if (st == PairState.PAIRED) {
++                        b.getComputer(computer.uuid).serverCert = pm.getPairedCert();
++                        b.invalidateStateForComputer(computer.uuid);
++                    } else if (st == PairState.PIN_WRONG || st == PairState.FAILED) {
++                        throw new IllegalStateException("配对码过期或已经用过了，请在电脑上重新点“添加”");
++                    } else if (st == PairState.ALREADY_IN_PROGRESS) {
++                        throw new IllegalStateException("电脑上还有一个配对在进行，稍等再试");
++                    } else {
++                        throw new IllegalStateException("配对没有成功（" + st + "）");
++                    }
++                }
++            } catch (Exception e) {
++                LimeLog.warning("TV add failed: " + e);
++                error = e instanceof IllegalStateException ? e.getMessage() : "添加失败：" + e.getMessage();
++            }
++
++            final String err = error;
++            final ComputerDetails done = computer;
++            a.runOnUiThread(() -> {
++                try { progress.dismiss(); } catch (Exception ignored) { }
++                if (err == null) {
++                    TvPairServer.setStatus("ok", "已添加");
++                    Toast.makeText(a, "已添加「" + name + "」", Toast.LENGTH_LONG).show();
++                    onPaired.accept(done);
++                } else {
++                    TvPairServer.setStatus("failed", err);
++                    new TvDialog(a).title("没有添加成功").message(err).button("知道了", true, null).showIt();
++                    onFailed.run();
++                }
++            });
++        }).start();
++    }
++
++    private static String nz(String s, String def) {
++        return s == null || s.isEmpty() ? def : s;
++    }
++}
+diff --git a/app/src/main/java/com/remotedesk/tv/TvConnectingView.java b/app/src/main/java/com/remotedesk/tv/TvConnectingView.java
+new file mode 100644
+index 0000000..dfed424
+--- /dev/null
++++ b/app/src/main/java/com/remotedesk/tv/TvConnectingView.java
+@@ -0,0 +1,123 @@
++package com.remotedesk.tv;
++
++import android.animation.ValueAnimator;
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Paint;
++import android.graphics.RectF;
++import android.view.Gravity;
++import android.view.View;
++import android.view.animation.LinearInterpolator;
++import android.widget.FrameLayout;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++
++/** 和 iPhone 版一样的“正在连接电脑”页面：渐变背景、转动的圆环里一个显示器、下面一行进度 */
++public class TvConnectingView extends FrameLayout {
++
++    private final TextView stage;
++    private final Ring ring;
++
++    public TvConnectingView(Context c, String pcName) {
++        super(c);
++        setClickable(true);
++        addView(new TvTheme.Background(c), new LayoutParams(-1, -1));
++
++        LinearLayout col = new LinearLayout(c);
++        col.setOrientation(LinearLayout.VERTICAL);
++        col.setGravity(Gravity.CENTER_HORIZONTAL);
++        addView(col, new LayoutParams(-2, -2, Gravity.CENTER));
++
++        FrameLayout badge = new FrameLayout(c);
++        ring = new Ring(c);
++        badge.addView(ring, new LayoutParams(TvTheme.dp(c, 190), TvTheme.dp(c, 190), Gravity.CENTER));
++        TvTheme.Monitor m = new TvTheme.Monitor(c);
++        badge.addView(m, new LayoutParams(TvTheme.dp(c, 92), TvTheme.dp(c, 80), Gravity.CENTER));
++        col.addView(badge, new LinearLayout.LayoutParams(TvTheme.dp(c, 190), TvTheme.dp(c, 190)));
++
++        TextView title = new TextView(c);
++        title.setText(pcName != null && !pcName.isEmpty() ? "正在连接「" + pcName + "」" : "正在连接电脑");
++        title.setTextColor(TvTheme.TEXT);
++        title.setTextSize(26);
++        title.getPaint().setFakeBoldText(true);
++        title.setPadding(0, TvTheme.dp(c, 26), 0, TvTheme.dp(c, 8));
++        title.setGravity(Gravity.CENTER);
++        col.addView(title, new LinearLayout.LayoutParams(-2, -2));
++
++        stage = new TextView(c);
++        stage.setText("正在准备画面和声音…");
++        stage.setTextColor(TvTheme.TEXT_SUB);
++        stage.setTextSize(15);
++        stage.setGravity(Gravity.CENTER);
++        col.addView(stage, new LinearLayout.LayoutParams(-2, -2));
++
++        TextView hint = new TextView(c);
++        hint.setText("按返回键取消");
++        hint.setTextColor(TvTheme.TEXT_FAINT);
++        hint.setTextSize(13);
++        LayoutParams hp = new LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
++        hp.bottomMargin = TvTheme.dp(c, 36);
++        addView(hint, hp);
++    }
++
++    /** Moonlight 的连接阶段（英文）换成好懂的中文 */
++    public void setStage(String s) {
++        String t = s == null ? "" : s.toLowerCase(java.util.Locale.ROOT);
++        String zh;
++        if (t.contains("name resolution")) zh = "正在查找电脑…";
++        else if (t.contains("rtsp")) zh = "正在和电脑握手…";
++        else if (t.contains("control")) zh = "正在建立控制通道…";
++        else if (t.contains("video")) zh = "正在准备画面…";
++        else if (t.contains("audio")) zh = "正在准备声音…";
++        else if (t.contains("input")) zh = "正在准备遥控操作…";
++        else zh = "正在建立连接…";
++        stage.setText(zh);
++    }
++
++    public void dismiss() {
++        ring.stop();
++        animate().alpha(0f).setDuration(220).withEndAction(() -> {
++            if (getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) getParent()).removeView(this);
++        }).start();
++    }
++
++    public boolean isShowing() {
++        return getParent() != null && getAlpha() > 0.5f;
++    }
++
++    /** 细圆环 + 一个绕着转的小亮点 */
++    private static class Ring extends View {
++        private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private float angle;
++        private final ValueAnimator anim;
++
++        Ring(Context c) {
++            super(c);
++            line.setStyle(Paint.Style.STROKE);
++            line.setStrokeWidth(TvTheme.dp(c, 1.5f));
++            line.setColor(0x55FFFFFF);
++            dot.setColor(0xFF7FD3FF);
++            fill.setColor(0x14FFFFFF);
++            anim = ValueAnimator.ofFloat(0, 360);
++            anim.setDuration(2400);
++            anim.setRepeatCount(ValueAnimator.INFINITE);
++            anim.setInterpolator(new LinearInterpolator());
++            anim.addUpdateListener(a -> { angle = (float) a.getAnimatedValue(); invalidate(); });
++            anim.start();
++        }
++
++        void stop() { anim.cancel(); }
++
++        @Override
++        protected void onDraw(Canvas c) {
++            float cx = getWidth() / 2f, cy = getHeight() / 2f;
++            float r = Math.min(cx, cy) - TvTheme.dp(getContext(), 8);
++            c.drawCircle(cx, cy, r, fill);
++            c.drawCircle(cx, cy, r, line);
++            double rad = Math.toRadians(angle - 90);
++            c.drawCircle(cx + (float) (r * Math.cos(rad)), cy + (float) (r * Math.sin(rad)), TvTheme.dp(getContext(), 5), dot);
++        }
++    }
++}
+diff --git a/app/src/main/java/com/remotedesk/tv/TvDialog.java b/app/src/main/java/com/remotedesk/tv/TvDialog.java
+new file mode 100644
+index 0000000..6e4e9e6
+--- /dev/null
++++ b/app/src/main/java/com/remotedesk/tv/TvDialog.java
+@@ -0,0 +1,237 @@
++package com.remotedesk.tv;
++
++import android.app.Dialog;
++import android.content.Context;
++import android.graphics.Color;
++import android.graphics.drawable.ColorDrawable;
++import android.graphics.drawable.GradientDrawable;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.view.Window;
++import android.view.WindowManager;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.TextView;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * 和 iPhone 版一样风格的弹窗：深色毛玻璃圆角面板、白色标题、选项一行一个、橙色主按钮。
++ * 遥控器上下左右在选项和按钮之间移动，选中的放大并加白边。
++ */
++public class TvDialog extends Dialog {
++
++    private final Context ctx;
++    private final LinearLayout panel;
++    private final LinearLayout body;
++    private final LinearLayout buttons;
++    private final List<View> focusables = new ArrayList<>();
++    private View preferredFocus;
++
++    public TvDialog(Context c) {
++        super(c);
++        ctx = c;
++        requestWindowFeature(Window.FEATURE_NO_TITLE);
++
++        panel = new LinearLayout(c);
++        panel.setOrientation(LinearLayout.VERTICAL);
++        panel.setPadding(dp(30), dp(26), dp(30), dp(24));
++        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0xF2263378, 0xF2231C5E, 0xF2141A3A});
++        bg.setCornerRadius(dp(26));
++        bg.setStroke(dp(1), 0x33FFFFFF);
++        panel.setBackground(bg);
++        panel.setClipChildren(false);   // 选中的按钮会稍微放大，白边别被面板切掉
++        panel.setClipToPadding(false);
++
++        body = new LinearLayout(c);
++        body.setOrientation(LinearLayout.VERTICAL);
++        ScrollView sv = new ScrollView(c);
++        sv.setVerticalScrollBarEnabled(false);
++        sv.setClipToPadding(false);
++        sv.setPadding(dp(6), dp(4), dp(6), dp(4));
++        sv.addView(body);
++        panel.addView(sv, new LinearLayout.LayoutParams(-1, -2, 1));
++
++        buttons = new LinearLayout(c);
++        buttons.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
++        buttons.setClipChildren(false);
++        LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(-1, -2);
++        bl.topMargin = dp(18);
++        panel.addView(buttons, bl);
++
++        setContentView(panel);
++        Window w = getWindow();
++        if (w != null) {
++            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
++            w.setLayout(dp(560), ViewGroup.LayoutParams.WRAP_CONTENT);
++            w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
++            w.setDimAmount(0.55f);
++        }
++        setOnShowListener(d -> {
++            View f = preferredFocus != null ? preferredFocus : (focusables.isEmpty() ? null : focusables.get(0));
++            if (f != null) f.requestFocus();
++        });
++    }
++
++    private int dp(float v) { return TvTheme.dp(ctx, v); }
++
++    public TvDialog width(int dpWidth) {
++        Window w = getWindow();
++        if (w != null) w.setLayout(dp(dpWidth), ViewGroup.LayoutParams.WRAP_CONTENT);
++        return this;
++    }
++
++    public TvDialog title(String t) {
++        TextView v = new TextView(ctx);
++        v.setText(t);
++        v.setTextColor(Color.WHITE);
++        v.setTextSize(22);
++        v.getPaint().setFakeBoldText(true);
++        v.setPadding(0, 0, 0, dp(10));
++        body.addView(v);
++        return this;
++    }
++
++    public TvDialog message(String m) {
++        TextView v = new TextView(ctx);
++        v.setText(m);
++        v.setTextColor(TvTheme.TEXT_SUB);
++        v.setTextSize(15);
++        v.setLineSpacing(0, 1.3f);
++        v.setPadding(0, 0, 0, dp(8));
++        body.addView(v);
++        return this;
++    }
++
++    /** 放一个自定义的控件（比如输入框） */
++    public TvDialog view(View v) {
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
++        lp.topMargin = dp(6);
++        lp.bottomMargin = dp(6);
++        body.addView(v, lp);
++        if (v.isFocusable()) focusables.add(v);
++        return this;
++    }
++
++    /** 一行选项（按下后关掉弹窗再执行） */
++    public TvDialog item(String label, Runnable action) {
++        return item(label, null, false, action);
++    }
++
++    public TvDialog item(String label, String sub, boolean checked, Runnable action) {
++        LinearLayout row = new LinearLayout(ctx);
++        row.setOrientation(LinearLayout.HORIZONTAL);
++        row.setGravity(Gravity.CENTER_VERTICAL);
++        row.setPadding(dp(18), dp(12), dp(18), dp(12));
++        row.setFocusable(true);
++        row.setBackground(rowBg(false));
++        LinearLayout texts = new LinearLayout(ctx);
++        texts.setOrientation(LinearLayout.VERTICAL);
++        TextView t = new TextView(ctx);
++        t.setText(label);
++        t.setTextColor(Color.WHITE);
++        t.setTextSize(17);
++        texts.addView(t);
++        if (sub != null && !sub.isEmpty()) {
++            TextView s = new TextView(ctx);
++            s.setText(sub);
++            s.setTextColor(TvTheme.TEXT_FAINT);
++            s.setTextSize(13);
++            s.setPadding(0, dp(2), 0, 0);
++            texts.addView(s);
++        }
++        row.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
++        if (checked) {
++            TextView ck = new TextView(ctx);
++            ck.setText("✓");
++            ck.setTextColor(TvTheme.ORANGE_A);
++            ck.setTextSize(20);
++            ck.getPaint().setFakeBoldText(true);
++            row.addView(ck);
++            preferredFocus = row;
++        }
++        row.setOnFocusChangeListener((v, f) -> v.setBackground(rowBg(f)));
++        row.setOnClickListener(v -> { dismiss(); if (action != null) action.run(); });
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
++        lp.topMargin = dp(6);
++        body.addView(row, lp);
++        focusables.add(row);
++        return this;
++    }
++
++    private GradientDrawable rowBg(boolean focused) {
++        GradientDrawable g = new GradientDrawable();
++        g.setColor(focused ? 0x40FFFFFF : 0x14FFFFFF);
++        g.setCornerRadius(dp(14));
++        if (focused) g.setStroke(dp(2), 0xE6FFFFFF);
++        return g;
++    }
++
++    /** 底部按钮；primary 是橙色的主按钮 */
++    public TvDialog button(String label, boolean primary, Runnable action) {
++        return button(label, primary, true, action);
++    }
++
++    public TvDialog button(String label, boolean primary, boolean dismissFirst, Runnable action) {
++        TextView b = new TextView(ctx);
++        b.setText(label);
++        b.setTextColor(Color.WHITE);
++        b.setTextSize(16);
++        b.getPaint().setFakeBoldText(primary);
++        b.setGravity(Gravity.CENTER);
++        b.setPadding(dp(24), 0, dp(24), 0);
++        b.setMinWidth(dp(110));
++        b.setFocusable(true);
++        b.setBackground(buttonBg(primary, false));
++        b.setOnFocusChangeListener((v, f) -> {
++            v.setBackground(buttonBg(primary, f));
++            v.animate().scaleX(f ? 1.06f : 1f).scaleY(f ? 1.06f : 1f).setDuration(120).start();
++        });
++        b.setOnClickListener(v -> {
++            if (dismissFirst) dismiss();
++            if (action != null) action.run();
++        });
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(48));
++        lp.leftMargin = dp(12);
++        buttons.addView(b, lp);
++        focusables.add(b);
++        if (primary && preferredFocus == null) preferredFocus = b;
++        return this;
++    }
++
++    private GradientDrawable buttonBg(boolean primary, boolean focused) {
++        GradientDrawable g = primary
++                ? new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{TvTheme.ORANGE_A, TvTheme.ORANGE_B})
++                : new GradientDrawable();
++        if (!primary) g.setColor(focused ? 0x40FFFFFF : 0x1FFFFFFF);
++        g.setCornerRadius(dp(24));
++        if (focused) g.setStroke(dp(3), Color.WHITE);
++        return g;
++    }
++
++    /** 指定弹出时先选中哪个（默认是主按钮或打勾的那一项） */
++    public TvDialog focus(View v) {
++        preferredFocus = v;
++        return this;
++    }
++
++    /** 第 i 个按钮（从 0 开始，按添加顺序） */
++    public View buttonAt(int i) {
++        return buttons.getChildAt(i);
++    }
++
++    public TvDialog cancelable(boolean c) {
++        setCancelable(c);
++        return this;
++    }
++
++    public TvDialog showIt() {
++        if (buttons.getChildCount() == 0) {
++            ((ViewGroup) buttons.getParent()).removeView(buttons);
++        }
++        show();
++        return this;
++    }
++}
+diff --git a/app/src/main/java/com/remotedesk/tv/TvHomeActivity.java b/app/src/main/java/com/remotedesk/tv/TvHomeActivity.java
+new file mode 100644
+index 0000000..28ef42b
+--- /dev/null
++++ b/app/src/main/java/com/remotedesk/tv/TvHomeActivity.java
+@@ -0,0 +1,537 @@
++package com.remotedesk.tv;
++
++import android.app.Activity;
++import android.content.ComponentName;
++import android.content.Intent;
++import android.content.ServiceConnection;
++import android.graphics.Color;
++import android.graphics.drawable.GradientDrawable;
++import android.os.Bundle;
++import android.os.IBinder;
++import android.view.Gravity;
++import android.view.KeyEvent;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.FrameLayout;
++import android.widget.HorizontalScrollView;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import com.limelight.LimeLog;
++import com.limelight.PcView;
++import com.limelight.binding.PlatformBinding;
++import com.limelight.computers.ComputerManagerListener;
++import com.limelight.computers.ComputerManagerService;
++import com.limelight.nvstream.http.ComputerDetails;
++import com.limelight.nvstream.http.NvApp;
++import com.limelight.nvstream.http.NvHTTP;
++import com.limelight.nvstream.http.PairingManager.PairState;
++import com.limelight.preferences.AddComputerManually;
++import com.limelight.utils.ServerHelper;
++
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * 远程桌面 TV 首页，和 iPhone 版一样：一张张电脑卡片，选中按确认直接连到电脑的「桌面」，不用再挑程序。
++ * 菜单键打开这台电脑的更多选项（原屏幕、删除……）。添加电脑在电脑端「设备与配对」里点“添加”。
++ */
++public class TvHomeActivity extends Activity {
++
++    private ComputerManagerService.ComputerManagerBinder binder;
++    private boolean polling, inForeground, addPending, connecting;
++    private final Map<String, ComputerDetails> computers = new LinkedHashMap<>();
++    private final Map<String, View> cards = new LinkedHashMap<>();
++
++    private LinearLayout row;
++    private View addCard;
++    private TextView sectionLabel;
++
++    private final ServiceConnection conn = new ServiceConnection() {
++        @Override
++        public void onServiceConnected(ComponentName name, IBinder service) {
++            final ComputerManagerService.ComputerManagerBinder b = (ComputerManagerService.ComputerManagerBinder) service;
++            new Thread(() -> {
++                b.waitForReady();
++                binder = b;
++                runOnUiThread(TvHomeActivity.this::startPolling);
++            }).start();
++        }
++
++        @Override
++        public void onServiceDisconnected(ComponentName name) {
++            binder = null;
++        }
++    };
++
++    private int dp(float v) { return TvTheme.dp(this, v); }
++
++    // 演示模式（说明文档截图用）：adb shell am start -n com.remotedesk.tv/com.remotedesk.tv.TvHomeActivity --es rd_demo home|connecting|add
++    // 只显示编出来的电脑，不连真电脑、不读真实数据
++    private String demo;
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        demo = getIntent().getStringExtra("rd_demo");
++        buildUi();
++        if (demo != null) {
++            showDemo();
++            return;
++        }
++        bindService(new Intent(this, ComputerManagerService.class), conn, BIND_AUTO_CREATE);
++        TvPairServer.start(this);
++        handleAdd(getIntent());
++    }
++
++    @Override
++    protected void onNewIntent(Intent intent) {
++        super.onNewIntent(intent);
++        setIntent(intent);
++        handleAdd(intent);
++    }
++
++    @Override
++    protected void onResume() {
++        super.onResume();
++        if (demo != null) return;
++        inForeground = true;
++        connecting = false;
++        // 远程画面还在后台：从桌面点开时直接接回去
++        if (!addPending && TvSession.resume(this)) return;
++        startPolling();
++    }
++
++    @Override
++    protected void onPause() {
++        super.onPause();
++        inForeground = false;
++        stopPolling(false);
++    }
++
++    @Override
++    protected void onDestroy() {
++        super.onDestroy();
++        stopPolling(false);
++        try { unbindService(conn); } catch (Exception ignored) { }
++    }
++
++    // ---------------------------------------------------------------------------------------------
++    // 界面
++
++    private void buildUi() {
++        FrameLayout root = new FrameLayout(this);
++        root.addView(new TvTheme.Background(this), new FrameLayout.LayoutParams(-1, -1));
++
++        LinearLayout col = new LinearLayout(this);
++        col.setOrientation(LinearLayout.VERTICAL);
++        col.setPadding(dp(40), dp(40), dp(56), dp(28));
++        root.addView(col, new FrameLayout.LayoutParams(-1, -1));
++
++        // 标题 + 设置
++        LinearLayout head = new LinearLayout(this);
++        head.setGravity(Gravity.CENTER_VERTICAL);
++        LinearLayout titles = new LinearLayout(this);
++        titles.setOrientation(LinearLayout.VERTICAL);
++        titles.setPadding(dp(16), 0, 0, 0);
++        TextView title = text("远程桌面", 34, TvTheme.TEXT, true);
++        titles.addView(title);
++        TextView sub = text("用遥控器操作你的电脑", 15, TvTheme.TEXT_SUB, false);
++        sub.setPadding(0, dp(4), 0, 0);
++        titles.addView(sub);
++        head.addView(titles, new LinearLayout.LayoutParams(0, -2, 1));
++        TextView gear = text("设置", 15, Color.WHITE, false);
++        gear.setGravity(Gravity.CENTER);
++        gear.setFocusable(true);
++        gear.setBackground(circle(false));
++        gear.setOnFocusChangeListener((v, f) -> { v.setBackground(circle(f)); scale(v, f ? 1.12f : 1f); });
++        gear.setOnClickListener(v -> startActivity(new Intent(this, TvSettingsActivity.class)));
++        head.addView(gear, new LinearLayout.LayoutParams(dp(64), dp(64)));
++        col.addView(head);
++
++        sectionLabel = text("我的电脑", 14, TvTheme.TEXT_FAINT, false);
++        sectionLabel.setPadding(dp(20), dp(30), 0, dp(4));
++        col.addView(sectionLabel);
++
++        HorizontalScrollView hs = new HorizontalScrollView(this);
++        hs.setHorizontalScrollBarEnabled(false);
++        hs.setClipToPadding(false);
++        hs.setClipChildren(false);
++        hs.setPadding(dp(16), dp(18), dp(16), dp(18));  // 选中的卡片会放大，留出边
++        row = new LinearLayout(this);
++        row.setClipChildren(false);
++        row.setClipToPadding(false);
++        hs.addView(row);
++        col.addView(hs, new LinearLayout.LayoutParams(-1, -2));
++
++        addCard = buildAddCard();
++        row.addView(addCard);
++
++        View spacer = new View(this);
++        col.addView(spacer, new LinearLayout.LayoutParams(-1, 0, 1));
++
++        TextView hint = text("确认键  连接　　·　　菜单键  更多选项　　·　　在别的应用里双击主页键  回到电脑", 13, TvTheme.TEXT_FAINT, false);
++        hint.setGravity(Gravity.CENTER);
++        col.addView(hint, new LinearLayout.LayoutParams(-1, -2));
++
++        setContentView(root);
++        addCard.requestFocus();
++    }
++
++    private TextView text(String s, float sp, int color, boolean bold) {
++        TextView t = new TextView(this);
++        t.setText(s);
++        t.setTextSize(sp);
++        t.setTextColor(color);
++        if (bold) t.getPaint().setFakeBoldText(true);
++        return t;
++    }
++
++    private GradientDrawable circle(boolean focused) {
++        GradientDrawable g = new GradientDrawable();
++        g.setShape(GradientDrawable.OVAL);
++        g.setColor(focused ? 0x40FFFFFF : 0x24FFFFFF);
++        g.setStroke(dp(focused ? 3 : 1), focused ? 0xE6FFFFFF : TvTheme.CARD_LINE);
++        return g;
++    }
++
++    private static void scale(View v, float s) {
++        v.animate().scaleX(s).scaleY(s).setDuration(140).start();
++    }
++
++    private LinearLayout.LayoutParams cardParams() {
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(330), dp(230));
++        lp.rightMargin = dp(26);
++        return lp;
++    }
++
++    private View buildAddCard() {
++        LinearLayout c = new LinearLayout(this);
++        c.setOrientation(LinearLayout.VERTICAL);
++        c.setGravity(Gravity.CENTER);
++        c.setPadding(dp(24), dp(20), dp(24), dp(20));
++        c.setFocusable(true);
++        c.setBackground(dashed(false));
++        c.setOnFocusChangeListener((v, f) -> { v.setBackground(dashed(f)); scale(v, f ? 1.05f : 1f); });
++
++        TextView plus = text("+", 30, Color.WHITE, false);
++        plus.setGravity(Gravity.CENTER);
++        plus.setBackground(circle(false));
++        c.addView(plus, new LinearLayout.LayoutParams(dp(56), dp(56)));
++        TextView t = text("添加电脑", 19, Color.WHITE, true);
++        t.setGravity(Gravity.CENTER);
++        t.setPadding(0, dp(14), 0, dp(6));
++        c.addView(t);
++        TextView s = text("在电脑上打开「远程桌面电脑端」\n设备与配对 → 添加电视 / 投影仪", 13, TvTheme.TEXT_SUB, false);
++        s.setGravity(Gravity.CENTER);
++        s.setLineSpacing(0, 1.25f);
++        c.addView(s);
++        c.setOnClickListener(v -> showAddHelp());
++        c.setLayoutParams(cardParams());
++        return c;
++    }
++
++    private GradientDrawable dashed(boolean focused) {
++        GradientDrawable g = new GradientDrawable();
++        g.setColor(focused ? 0x26FFFFFF : 0x0AFFFFFF);
++        g.setCornerRadius(dp(24));
++        g.setStroke(dp(focused ? 3 : 2), focused ? 0xE6FFFFFF : 0x55FFFFFF, dp(10), dp(7));
++        return g;
++    }
++
++    private void showAddHelp() {
++        new TvDialog(this)
++                .title("添加电脑")
++                .message("1. 在电脑上打开「远程桌面电脑端」\n2. 进入「设备与配对」\n3. 在「添加电视 / 投影仪」里找到「" + TvPairServer.deviceName(this)
++                        + "」，点“添加”\n4. 回到这里，按遥控器确认键\n\n电脑和这台投影仪要连同一个路由器。")
++                .button("手动输入地址", false, () -> startActivity(new Intent(this, AddComputerManually.class)))
++                .button("知道了", true, null)
++                .showIt();
++    }
++
++    // ---------------------------------------------------------------------------------------------
++    // 电脑卡片
++
++    private void updateComputer(ComputerDetails d) {
++        if (d == null || d.uuid == null) return;
++        computers.put(d.uuid, d);
++        View card = cards.get(d.uuid);
++        boolean isNew = card == null;
++        if (isNew) {
++            card = buildComputerCard(d.uuid);
++            cards.put(d.uuid, card);
++            row.addView(card, row.getChildCount() - 1);
++        }
++        bindCard(card, d);
++        sectionLabel.setText("我的电脑 · " + computers.size() + " 台");
++        if (isNew && computers.size() == 1 && addCard.hasFocus()) card.requestFocus();
++    }
++
++    private View buildComputerCard(String uuid) {
++        LinearLayout c = new LinearLayout(this);
++        c.setOrientation(LinearLayout.VERTICAL);
++        c.setPadding(dp(22), dp(20), dp(22), dp(20));
++        c.setFocusable(true);
++        c.setBackground(TvTheme.card(this, false));
++        c.setOnFocusChangeListener((v, f) -> { v.setBackground(TvTheme.card(this, f)); scale(v, f ? 1.05f : 1f); });
++
++        LinearLayout top = new LinearLayout(this);
++        top.setGravity(Gravity.CENTER_VERTICAL);
++        TvTheme.Monitor icon = new TvTheme.Monitor(this);
++        icon.setTag("icon");
++        top.addView(icon, new LinearLayout.LayoutParams(dp(84), dp(72)));
++        LinearLayout info = new LinearLayout(this);
++        info.setOrientation(LinearLayout.VERTICAL);
++        info.setPadding(dp(16), 0, 0, 0);
++        TextView name = text("", 20, Color.WHITE, true);
++        name.setTag("name");
++        name.setSingleLine(true);
++        info.addView(name);
++        TextView pill = text("", 12, TvTheme.GREEN, false);
++        pill.setTag("pill");
++        pill.setPadding(dp(10), dp(3), dp(10), dp(3));
++        LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(-2, -2);
++        pl.topMargin = dp(6);
++        info.addView(pill, pl);
++        TextView addr = text("", 12, TvTheme.TEXT_FAINT, false);
++        addr.setTag("addr");
++        addr.setPadding(0, dp(6), 0, 0);
++        info.addView(addr);
++        top.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
++        c.addView(top);
++
++        View spacer = new View(this);
++        c.addView(spacer, new LinearLayout.LayoutParams(-1, 0, 1));
++
++        TextView button = text("连接", 17, Color.WHITE, true);
++        button.setTag("button");
++        button.setGravity(Gravity.CENTER);
++        c.addView(button, new LinearLayout.LayoutParams(-1, dp(50)));
++
++        c.setOnClickListener(v -> onCardClick(uuid));
++        c.setOnKeyListener((v, keyCode, e) -> {
++            if (keyCode == KeyEvent.KEYCODE_MENU && e.getAction() == KeyEvent.ACTION_UP) {
++                showOptions(uuid);
++                return true;
++            }
++            return keyCode == KeyEvent.KEYCODE_MENU;
++        });
++        c.setOnLongClickListener(v -> { showOptions(uuid); return true; });
++        c.setLayoutParams(cardParams());
++        return c;
++    }
++
++    private void bindCard(View card, ComputerDetails d) {
++        ((TextView) card.findViewWithTag("name")).setText(d.name != null ? d.name : "电脑");
++        TextView pill = card.findViewWithTag("pill");
++        TextView addr = card.findViewWithTag("addr");
++        TextView button = card.findViewWithTag("button");
++        TvTheme.Monitor icon = card.findViewWithTag("icon");
++
++        ComputerDetails.AddressTuple a = d.activeAddress != null ? d.activeAddress : d.manualAddress != null ? d.manualAddress : d.localAddress;
++        addr.setText(a != null ? a.address + ":" + a.port : "");
++
++        String status;
++        int color;
++        boolean primary = false;
++        String action = "连接";
++        if (d.state == ComputerDetails.State.ONLINE) {
++            if (d.pairState == PairState.PAIRED) {
++                primary = true;
++                if (d.runningGameId != 0) {
++                    status = "在线 · 正在使用";
++                    action = "继续";
++                } else {
++                    status = "在线 · 已配对";
++                }
++                color = TvTheme.GREEN;
++            } else {
++                status = "在线 · 未配对";
++                color = TvTheme.AMBER;
++                action = "在电脑上添加这台投影仪";
++            }
++        } else if (d.state == ComputerDetails.State.OFFLINE) {
++            status = "离线";
++            color = 0xFF9AA3BF;
++        } else {
++            status = "正在查找…";
++            color = 0xFF9AA3BF;
++        }
++        pill.setText("●  " + status);
++        pill.setTextColor(color);
++        pill.setBackground(TvTheme.pill(this, color));
++        button.setText(action);
++        button.setBackground(primary ? TvTheme.orangeButton(this) : TvTheme.rounded(0x24FFFFFF, dp(16)));
++        button.setTextColor(primary ? Color.WHITE : 0xCCFFFFFF);
++        icon.setDim(d.state != ComputerDetails.State.ONLINE);
++    }
++
++    private void onCardClick(String uuid) {
++        ComputerDetails d = computers.get(uuid);
++        if (d == null) return;
++        if (d.state != ComputerDetails.State.ONLINE) {
++            Toast.makeText(this, "电脑现在连不上：确认它开着，风哥远程在运行", Toast.LENGTH_LONG).show();
++            return;
++        }
++        if (d.pairState != PairState.PAIRED) {
++            showAddHelp();
++            return;
++        }
++        connect(d, false);
++    }
++
++    private void showOptions(String uuid) {
++        ComputerDetails d = computers.get(uuid);
++        if (d == null) return;
++        boolean ready = d.state == ComputerDetails.State.ONLINE && d.pairState == PairState.PAIRED;
++        new TvDialog(this)
++                .title(d.name)
++                .item("连接「桌面」", "推荐：电脑开一块和投影仪一样大的屏幕", false, () -> onCardClick(uuid))
++                .item("连接「原屏幕」", "直接看电脑显示器上的画面", false, () -> { if (ready) connect(d, true); else onCardClick(uuid); })
++                .item("选择其他程序", "电脑上设置的其他程序", false, () -> startActivity(new Intent(this, PcView.class)))
++                .item("删除这台电脑", "删除后要在电脑端重新添加", false, () -> confirmDelete(uuid))
++                .showIt();
++    }
++
++    private void confirmDelete(String uuid) {
++        ComputerDetails d = computers.get(uuid);
++        if (d == null) return;
++        TvDialog dlg = new TvDialog(this);
++        dlg
++                .title("删除「" + d.name + "」？")
++                .message("删除后要在电脑端「设备与配对」里重新添加这台投影仪。")
++                .button("取消", false, null)
++                .button("删除", true, () -> {
++                    if (binder != null) binder.removeComputer(d);
++                    computers.remove(uuid);
++                    View card = cards.remove(uuid);
++                    if (card != null) row.removeView(card);
++                    sectionLabel.setText(computers.isEmpty() ? "我的电脑" : "我的电脑 · " + computers.size() + " 台");
++                    addCard.requestFocus();
++                });
++        dlg.focus(dlg.buttonAt(0)).showIt();  // 默认停在“取消”上，防止误删
++    }
++
++    // ---------------------------------------------------------------------------------------------
++    // 连接：和 iPhone 版一样，自动选「桌面」（没有就选其他），正在用的就接着用
++
++    private void connect(ComputerDetails d, boolean originalScreen) {
++        if (connecting || binder == null) return;
++        connecting = true;
++        final ComputerManagerService.ComputerManagerBinder b = binder;
++        new Thread(() -> {
++            NvApp chosen = null;
++            String error = null;
++            try {
++                NvHTTP http = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(d), d.httpsPort, b.getUniqueId(),
++                        d.serverCert, PlatformBinding.getCryptoProvider(this));
++                List<NvApp> apps = http.getAppList();
++                String[] preferred = originalScreen ? new String[]{"原屏幕"} : new String[]{"桌面", "Desktop", "Virtual Display", "虚拟显示器"};
++                if (!originalScreen && d.runningGameId != 0) {
++                    for (NvApp app : apps) if (app.getAppId() == d.runningGameId) { chosen = app; break; }
++                }
++                for (String name : preferred) {
++                    if (chosen != null) break;
++                    for (NvApp app : apps) if (name.equals(app.getAppName())) { chosen = app; break; }
++                }
++                if (chosen == null && !originalScreen) {
++                    for (NvApp app : apps) if (!"原屏幕".equals(app.getAppName())) { chosen = app; break; }
++                }
++                if (chosen == null) error = originalScreen ? "电脑上没有「原屏幕」" : "电脑上没有可以连接的桌面";
++            } catch (Exception e) {
++                LimeLog.warning("TV connect: " + e);
++                error = "连不上电脑：" + e.getMessage();
++            }
++            final NvApp app = chosen;
++            final String err = error;
++            runOnUiThread(() -> {
++                if (err != null) {
++                    connecting = false;
++                    Toast.makeText(this, err, Toast.LENGTH_LONG).show();
++                    return;
++                }
++                LimeLog.info("TV home: launching " + app.getAppName() + " on " + d.name);
++                ServerHelper.doStart(this, app, d, b);
++            });
++        }).start();
++    }
++
++    // ---------------------------------------------------------------------------------------------
++    // 电脑状态
++
++    private void startPolling() {
++        if (binder == null || polling || !inForeground) return;
++        polling = true;
++        binder.startPolling(new ComputerManagerListener() {
++            @Override
++            public void notifyComputerUpdated(ComputerDetails details) {
++                runOnUiThread(() -> { if (polling) updateComputer(details); });
++            }
++        });
++    }
++
++    private void stopPolling(boolean wait) {
++        if (binder == null || !polling) return;
++        polling = false;
++        binder.stopPolling();
++        if (wait) binder.waitForPollingStopped();
++    }
++
++    private void showDemo() {
++        ComputerDetails a = new ComputerDetails();
++        a.uuid = "demo-1";
++        a.name = "书房电脑";
++        a.state = ComputerDetails.State.ONLINE;
++        a.pairState = PairState.PAIRED;
++        a.manualAddress = new ComputerDetails.AddressTuple("192.168.1.20", 47989);
++        ComputerDetails b = new ComputerDetails();
++        b.uuid = "demo-2";
++        b.name = "办公室电脑";
++        b.state = ComputerDetails.State.OFFLINE;
++        b.pairState = PairState.PAIRED;
++        b.manualAddress = new ComputerDetails.AddressTuple("192.168.1.35", 47989);
++        updateComputer(a);
++        updateComputer(b);
++        View first = cards.get("demo-1");
++        if (first != null) first.requestFocus();
++        if ("connecting".equals(demo)) {
++            TvConnectingView v = new TvConnectingView(this, "书房电脑");
++            v.setStage("RTSP handshake");
++            addContentView(v, new android.view.ViewGroup.LayoutParams(-1, -1));
++        } else if ("add".equals(demo)) {
++            new TvDialog(this)
++                    .title("添加电脑「书房电脑」")
++                    .message("这台电脑想添加这台投影仪。添加后，就能用遥控器操作这台电脑了。")
++                    .button("不要", false, null)
++                    .button("添加", true, null)
++                    .showIt();
++        }
++    }
++
++    // ---------------------------------------------------------------------------------------------
++    // 电脑端推过来的“添加这台投影仪”
++
++    private void handleAdd(Intent intent) {
++        String url = intent != null ? intent.getStringExtra(TvPairServer.EXTRA_ADD_URL) : null;
++        if (url == null) return;
++        intent.removeExtra(TvPairServer.EXTRA_ADD_URL);
++        addPending = true;
++        TvAddFlow.start(this, url, () -> binder,
++                computer -> {
++                    addPending = false;
++                    startPolling();
++                    if (computer != null) {
++                        updateComputer(computer);
++                        View card = cards.get(computer.uuid);
++                        if (card != null) card.requestFocus();
++                    }
++                },
++                () -> runOnUiThread(() -> stopPolling(false)),
++                () -> {
++                    addPending = false;
++                    startPolling();
++                });
++    }
++}
+diff --git a/app/src/main/java/com/remotedesk/tv/TvPairServer.java b/app/src/main/java/com/remotedesk/tv/TvPairServer.java
+new file mode 100644
+index 0000000..085ddbb
+--- /dev/null
++++ b/app/src/main/java/com/remotedesk/tv/TvPairServer.java
+@@ -0,0 +1,207 @@
++package com.remotedesk.tv;
++
++import android.content.Context;
++import android.content.Intent;
++import android.net.wifi.WifiManager;
++import android.os.Build;
++import android.provider.Settings;
++
++import com.limelight.LimeLog;
++
++import org.json.JSONObject;
++
++import java.io.BufferedReader;
++import java.io.ByteArrayOutputStream;
++import java.io.InputStream;
++import java.io.InputStreamReader;
++import java.io.OutputStream;
++import java.net.DatagramPacket;
++import java.net.DatagramSocket;
++import java.net.InetSocketAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.nio.charset.StandardCharsets;
++
++/**
++ * 电脑端“添加投影仪”：和 iPhone 扫码添加是同一套一次性配对码，只是投影仪没有摄像头，改成电脑端直接推过来。
++ *
++ *  - 发现：电脑端往局域网广播 "RDTV?"（UDP 31688），投影仪回 "RDTV!" + {name, port}
++ *  - 添加：电脑端 POST http://投影仪:31688/add，正文是二维码里那条 remotedesk://add?... 链接；
++ *          投影仪弹窗让用户按确认，确认后自动配对（不用输 PIN）
++ *  - 进度：GET /status → {state: idle|waiting|pairing|ok|failed|rejected, message}
++ *
++ * 只在局域网内监听；真正决定添加与否的是投影仪上的确认弹窗。
++ */
++public final class TvPairServer {
++
++    public static final int PORT = 31688;
++    public static final String EXTRA_ADD_URL = "remotedesk_add_url";
++
++    private static boolean started;
++    private static Context app;
++    private static volatile String state = "idle";
++    private static volatile String message = "";
++
++    private TvPairServer() { }
++
++    public static synchronized void start(Context c) {
++        if (started) return;
++        started = true;
++        app = c.getApplicationContext();
++        Thread udp = new Thread(TvPairServer::runDiscovery, "rdtv-discovery");
++        udp.setDaemon(true);
++        udp.start();
++        Thread http = new Thread(TvPairServer::runHttp, "rdtv-http");
++        http.setDaemon(true);
++        http.start();
++    }
++
++    /** 配对进度，PcView 更新，电脑端查询 */
++    public static void setStatus(String s, String msg) {
++        state = s;
++        message = msg != null ? msg : "";
++        LimeLog.info("TV pair status " + s + " " + message);
++    }
++
++    public static String deviceName(Context c) {
++        String n = null;
++        try { n = Settings.Global.getString(c.getContentResolver(), "device_name"); } catch (Exception ignored) { }
++        if (n == null || n.trim().isEmpty()) n = Build.MODEL;
++        return n.trim();
++    }
++
++    private static String infoJson() {
++        try {
++            JSONObject j = new JSONObject();
++            j.put("app", "remotedesk-tv");
++            j.put("name", deviceName(app));
++            j.put("model", Build.MANUFACTURER + " " + Build.MODEL);
++            j.put("port", PORT);
++            return j.toString();
++        } catch (Exception e) {
++            return "{}";
++        }
++    }
++
++    // ---------------------------------------------------------------------------------------------
++
++    private static void runDiscovery() {
++        WifiManager.MulticastLock lock = null;
++        try {
++            WifiManager wm = (WifiManager) app.getSystemService(Context.WIFI_SERVICE);
++            if (wm != null) {
++                lock = wm.createMulticastLock("rdtv-discovery");
++                lock.setReferenceCounted(false);
++                lock.acquire();
++            }
++        } catch (Exception ignored) { }
++        while (true) {
++            try (DatagramSocket sock = new DatagramSocket(null)) {
++                sock.setReuseAddress(true);
++                sock.setBroadcast(true);
++                sock.bind(new InetSocketAddress(PORT));
++                byte[] buf = new byte[512];
++                while (true) {
++                    DatagramPacket p = new DatagramPacket(buf, buf.length);
++                    sock.receive(p);
++                    String s = new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8);
++                    if (!s.startsWith("RDTV?")) continue;
++                    byte[] reply = ("RDTV!" + infoJson()).getBytes(StandardCharsets.UTF_8);
++                    sock.send(new DatagramPacket(reply, reply.length, p.getAddress(), p.getPort()));
++                }
++            } catch (Exception e) {
++                LimeLog.warning("TV discovery: " + e);
++                try { Thread.sleep(3000); } catch (InterruptedException ie) { return; }
++            }
++        }
++    }
++
++    private static void runHttp() {
++        while (true) {
++            try (ServerSocket server = new ServerSocket()) {
++                server.setReuseAddress(true);
++                server.bind(new InetSocketAddress(PORT));
++                while (true) {
++                    Socket s = server.accept();
++                    try {
++                        s.setSoTimeout(5000);
++                        handle(s);
++                    } catch (Exception e) {
++                        LimeLog.warning("TV pair http: " + e);
++                    } finally {
++                        try { s.close(); } catch (Exception ignored) { }
++                    }
++                }
++            } catch (Exception e) {
++                LimeLog.warning("TV pair server: " + e);
++                try { Thread.sleep(3000); } catch (InterruptedException ie) { return; }
++            }
++        }
++    }
++
++    private static void handle(Socket s) throws Exception {
++        InputStream in = s.getInputStream();
++        BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8));
++        String line = r.readLine();
++        if (line == null) return;
++        String[] parts = line.split(" ");
++        if (parts.length < 2) return;
++        String method = parts[0], path = parts[1];
++        int len = 0;
++        String h;
++        while ((h = r.readLine()) != null && !h.isEmpty()) {
++            int c = h.indexOf(':');
++            if (c > 0 && h.substring(0, c).trim().equalsIgnoreCase("content-length")) {
++                len = Integer.parseInt(h.substring(c + 1).trim());
++            }
++        }
++        StringBuilder body = new StringBuilder();
++        if (len > 0 && len < 8192) {
++            char[] cb = new char[len];
++            int got = 0;
++            while (got < len) {
++                int n = r.read(cb, got, len - got);
++                if (n < 0) break;
++                got += n;
++            }
++            body.append(cb, 0, got);
++        }
++
++        int code = 200;
++        String out;
++        if (method.equals("GET") && path.startsWith("/info")) {
++            out = infoJson();
++        } else if (method.equals("GET") && path.startsWith("/status")) {
++            JSONObject j = new JSONObject();
++            j.put("state", state);
++            j.put("message", message);
++            out = j.toString();
++        } else if (method.equals("POST") && path.startsWith("/add")) {
++            String url = body.toString().trim();
++            if (!url.startsWith("remotedesk://add?")) {
++                code = 400;
++                out = "{\"ok\":false,\"message\":\"bad url\"}";
++            } else {
++                setStatus("waiting", "请在投影仪上按确认键");
++                Intent i = new Intent(app, TvHomeActivity.class);
++                i.putExtra(EXTRA_ADD_URL, url);
++                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
++                app.startActivity(i);
++                out = "{\"ok\":true}";
++            }
++        } else {
++            code = 404;
++            out = "{}";
++        }
++        byte[] b = out.getBytes(StandardCharsets.UTF_8);
++        OutputStream os = s.getOutputStream();
++        ByteArrayOutputStream resp = new ByteArrayOutputStream();
++        resp.write(("HTTP/1.1 " + code + (code == 200 ? " OK" : " Error") + "\r\n"
++                + "Content-Type: application/json; charset=utf-8\r\n"
++                + "Content-Length: " + b.length + "\r\n"
++                + "Connection: close\r\n\r\n").getBytes(StandardCharsets.UTF_8));
++        resp.write(b);
++        os.write(resp.toByteArray());
++        os.flush();
++    }
++}
+diff --git a/app/src/main/java/com/remotedesk/tv/TvRemote.java b/app/src/main/java/com/remotedesk/tv/TvRemote.java
+new file mode 100644
+index 0000000..d7951d1
+--- /dev/null
++++ b/app/src/main/java/com/remotedesk/tv/TvRemote.java
+@@ -0,0 +1,881 @@
++package com.remotedesk.tv;
++
++import android.app.Activity;
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.Paint;
++import android.graphics.RectF;
++import android.graphics.drawable.GradientDrawable;
++import android.os.Handler;
++import android.os.Looper;
++import android.text.Editable;
++import android.text.InputType;
++import android.text.TextWatcher;
++import android.view.inputmethod.BaseInputConnection;
++import android.util.TypedValue;
++import android.view.Gravity;
++import android.view.InputDevice;
++import android.view.KeyEvent;
++import android.view.View;
++import android.view.ViewGroup;
++import android.view.WindowManager;
++import android.view.inputmethod.EditorInfo;
++import android.view.inputmethod.InputMethodManager;
++import android.widget.Button;
++import android.widget.EditText;
++import android.widget.FrameLayout;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.TextView;
++
++import com.limelight.LimeLog;
++import com.limelight.nvstream.NvConnection;
++import com.limelight.nvstream.http.NvHTTP;
++import com.limelight.nvstream.input.KeyboardPacket;
++import com.limelight.nvstream.input.MouseButtonPacket;
++
++import org.json.JSONArray;
++import org.json.JSONObject;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++
++/**
++ * 远程桌面 TV：用遥控器操作电脑。
++ *
++ * 两种方式（菜单键里切换，记住上次的选择）：
++ *  - 跳按钮：向电脑要当前窗口里能点的控件位置，方向键在它们之间跳（带高亮框），确认键点击。
++ *    一个方向上没有按钮了：上下键就滚动页面。读不到控件的程序自动换成光标模式。
++ *  - 光标：方向键移动鼠标，按住越久越快；碰到屏幕上下边缘继续按就滚动。
++ * 确认键：短按左键，长按右键。返回键：浏览器 / 文件夹 / Claude / DeepSeek 里是“后退”，其它程序是 Esc；长按返回键断开。
++ * 菜单键：工具栏（切换方式、语音 / 打字输入、切换程序、显示桌面、Claude / DeepSeek 专用键、断开）。
++ * 语音键（搜索 / 语音助手键）：打开输入框，用搜狗输入法说话，文字直接打进电脑。
++ */
++public class TvRemote {
++
++    public interface Host {
++        NvConnection connection();
++        NvHTTP http();
++        Activity activity();
++        View streamView();
++        int streamWidth();
++        int streamHeight();
++        void disconnect();
++        /** 别的设备（手机）接管了电脑屏幕：投影仪退到悬浮窗待命，连接不断 */
++        void stepAside();
++    }
++
++    private enum Mode { FOCUS, POINTER }
++
++    // Windows 虚拟键码
++    private static final int VK_BACK = 0x08, VK_TAB = 0x09, VK_RETURN = 0x0D, VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12,
++            VK_ESCAPE = 0x1B, VK_LEFT = 0x25, VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28, VK_LWIN = 0x5B;
++
++    private static final String PREFS = "remotedesk_tv";
++
++    private final Host host;
++    private final Activity activity;
++    private final Handler ui = new Handler(Looper.getMainLooper());
++    private final ExecutorService net = Executors.newSingleThreadExecutor();
++    private final SharedPreferences prefs;
++
++    private Mode mode;
++    private float px, py;                       // 鼠标位置（电脑画面像素）
++    private final List<RectF> targets = new ArrayList<>();
++    private int focus = -1;
++    private int targetsGen = 0;
++    private long okDownAt, backDownAt;
++    private long lastOkClickAt;               // 上一次确认键点击的时间（Claude 里双击确认 = Tab）
++    private static final long DOUBLE_OK_MS = 400;
++    private boolean okLongFired, backLongFired;
++    private boolean vScrolled;                  // 这次按住上/下键已经在滚动
++    private String foregroundExe = "";
++    private boolean stopped;
++    private long ownerCheckAfter;              // 刚回到画面的几秒内不查“屏幕归谁”，等自己的接管生效
++    private final Runnable pollOwner = this::pollOwner;
++
++    private FrameLayout overlay;
++    private FocusFrame frame;
++    private TextView hint;
++    private LinearLayout menu;
++    private final List<Button> menuButtons = new ArrayList<>();
++    private final Runnable hideHint = () -> { if (hint != null) hint.setVisibility(View.GONE); };
++    private final Runnable pollWindows = this::pollWindows;
++
++    public TvRemote(Host host) {
++        this.host = host;
++        this.activity = host.activity();
++        this.prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
++        this.mode = "pointer".equals(prefs.getString("mode", "focus")) ? Mode.POINTER : Mode.FOCUS;
++        px = host.streamWidth() / 2f;
++        py = host.streamHeight() / 2f;
++        buildOverlay();
++    }
++
++    /** 串流开始：拿窗口和控件信息 */
++    public void start() {
++        stopped = false;
++        ownerCheckAfter = android.os.SystemClock.uptimeMillis() + 5000;
++        ui.postDelayed(pollWindows, 1500);
++        ui.postDelayed(pollOwner, 5000);
++        refreshTargets(1200);
++        showHint(mode == Mode.FOCUS ? "方向键在按钮间跳，按住上/下键滚动页面 · 菜单键打开工具栏" : "方向键移动光标，确认键点击 · 菜单键打开工具栏", 4000);
++    }
++
++    public void stop() {
++        stopped = true;
++        ui.removeCallbacksAndMessages(null);
++    }
++
++    // ---------------------------------------------------------------------------------------------
++    // 按键
++
++    /** 是不是遥控器（而不是真键盘、手柄）发来的按键 */
++    private static boolean isRemote(KeyEvent e) {
++        InputDevice d = e.getDevice();
++        if (d == null) return false;
++        if (d.isVirtual()) return true;  // adb / 手机遥控 App 注入的按键
++        int s = d.getSources();
++        if ((s & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD || (s & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
++            return false;
++        }
++        return d.getKeyboardType() != InputDevice.KEYBOARD_TYPE_ALPHABETIC;
++    }
++
++    private static boolean isOk(int k) {
++        return k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER || k == KeyEvent.KEYCODE_NUMPAD_ENTER;
++    }
++
++    private static boolean isVoice(int k) {
++        return k == KeyEvent.KEYCODE_SEARCH || k == KeyEvent.KEYCODE_VOICE_ASSIST || k == KeyEvent.KEYCODE_ASSIST;
++    }
++
++    /** 返回 true 表示这个按键已经处理，不再交给 Moonlight */
++    public boolean onKeyDown(KeyEvent e) {
++        if (!isRemote(e)) return false;
++        int k = e.getKeyCode();
++        if (e.getRepeatCount() == 0) LimeLog.info("TV key down " + k + " (" + KeyEvent.keyCodeToString(k) + ") dev=" + (e.getDevice() != null ? e.getDevice().getName() : "?"));
++        if (menu != null && menu.getVisibility() == View.VISIBLE) {
++            // 菜单打开时按键全部留在菜单里：方向键自己挪选中项（放行的话 Moonlight 会把它发给电脑，菜单就不动了）
++            if (k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_DOWN) {
++                moveMenuFocus(k == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP : View.FOCUS_DOWN);
++            }
++            return true;  // 返回、菜单键抬起时关菜单；确认键抬起时点选中项
++        }
++        switch (k) {
++            case KeyEvent.KEYCODE_DPAD_UP: case KeyEvent.KEYCODE_DPAD_DOWN:
++            case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_DPAD_RIGHT:
++                onDirection(k, e.getRepeatCount());
++                return true;
++            case KeyEvent.KEYCODE_PAGE_UP: case KeyEvent.KEYCODE_CHANNEL_UP:
++                scroll(3);
++                return true;
++            case KeyEvent.KEYCODE_PAGE_DOWN: case KeyEvent.KEYCODE_CHANNEL_DOWN:
++                scroll(-3);
++                return true;
++            case KeyEvent.KEYCODE_MENU:
++                return true;
++            case KeyEvent.KEYCODE_BACK:
++                if (e.getRepeatCount() == 0) { backDownAt = e.getEventTime(); backLongFired = false; }
++                else if (!backLongFired && e.getEventTime() - backDownAt > 800) { backLongFired = true; confirmDisconnect(); }
++                return true;
++            default:
++                if (isOk(k)) {
++                    if (e.getRepeatCount() == 0) { okDownAt = e.getEventTime(); okLongFired = false; }
++                    else if (!okLongFired && e.getEventTime() - okDownAt > 500) {
++                        okLongFired = true;
++                        click(MouseButtonPacket.BUTTON_RIGHT);
++                        showHint("右键", 900);
++                    }
++                    return true;
++                }
++                if (isVoice(k)) {
++                    if (e.getRepeatCount() == 0) openTextInput(true);
++                    return true;
++                }
++                return false;
++        }
++    }
++
++    public boolean onKeyUp(KeyEvent e) {
++        if (!isRemote(e)) return false;
++        int k = e.getKeyCode();
++        if (menu != null && menu.getVisibility() == View.VISIBLE) {
++            if (k == KeyEvent.KEYCODE_BACK || k == KeyEvent.KEYCODE_MENU) { hideMenu(); return true; }
++            if (isOk(k)) {
++                View cur = menu.findFocus();
++                if (cur != null) cur.performClick();
++            }
++            return true;
++        }
++        switch (k) {
++            case KeyEvent.KEYCODE_DPAD_UP: case KeyEvent.KEYCODE_DPAD_DOWN:
++                onVerticalUp(k);
++                return true;
++            case KeyEvent.KEYCODE_DPAD_LEFT: case KeyEvent.KEYCODE_DPAD_RIGHT:
++            case KeyEvent.KEYCODE_PAGE_UP: case KeyEvent.KEYCODE_PAGE_DOWN:
++            case KeyEvent.KEYCODE_CHANNEL_UP: case KeyEvent.KEYCODE_CHANNEL_DOWN:
++                return true;
++            case KeyEvent.KEYCODE_MENU:
++                showMenu();
++                return true;
++            case KeyEvent.KEYCODE_BACK:
++                if (!backLongFired) appBack();
++                return true;
++            default:
++                if (isOk(k)) {
++                    if (!okLongFired) {
++                        long downAt = e.getDownTime();
++                        if (isClaude() && lastOkClickAt != 0 && downAt - lastOkClickAt < DOUBLE_OK_MS) {
++                            // Claude 里快速连按两下确认：第二下发 Tab（第一下已经点在输入框里了）
++                            lastOkClickAt = 0;
++                            tap(VK_TAB);
++                            showHint("Tab", 700);
++                        } else {
++                            click(MouseButtonPacket.BUTTON_LEFT);
++                            lastOkClickAt = e.getEventTime();
++                            refreshTargets(700);
++                        }
++                    }
++                    return true;
++                }
++                return isVoice(k);
++        }
++    }
++
++    // ---------------------------------------------------------------------------------------------
++    // 方向键
++
++    private void onDirection(int k, int repeat) {
++        if (mode == Mode.FOCUS && !targets.isEmpty()) {
++            boolean vertical = k == KeyEvent.KEYCODE_DPAD_UP || k == KeyEvent.KEYCODE_DPAD_DOWN;
++            if (vertical) {
++                // 上/下：短按在松开时跳按钮；按住就连续滚动页面，越按越快
++                if (repeat == 0) { vScrolled = false; return; }
++                if (!vScrolled) { vScrolled = true; frame.hide(); showHint("滚动中，松开停下", 1200); }
++                int amount = repeat < 15 ? 50 : repeat < 40 ? 90 : 160;
++                scrollRaw(k == KeyEvent.KEYCODE_DPAD_UP ? amount : -amount);
++                return;
++            }
++            if (repeat > 0 && repeat % 3 != 0) return;  // 左右按住时慢一点连续跳
++            jump(k);
++            return;
++        }
++        // 光标：按住越久越快
++        float w = host.streamWidth(), h = host.streamHeight();
++        float step = Math.min(6 + repeat * 4, 70) * Math.max(1f, w / 1920f);
++        float nx = px, ny = py;
++        switch (k) {
++            case KeyEvent.KEYCODE_DPAD_UP: ny -= step; break;
++            case KeyEvent.KEYCODE_DPAD_DOWN: ny += step; break;
++            case KeyEvent.KEYCODE_DPAD_LEFT: nx -= step; break;
++            default: nx += step; break;
++        }
++        // 到了上下边缘还往外按：滚动
++        if (ny < 0 && py <= 0.5f) { scroll(2); return; }
++        if (ny > h - 1 && py >= h - 1.5f) { scroll(-2); return; }
++        px = Math.max(0, Math.min(w - 1, nx));
++        py = Math.max(0, Math.min(h - 1, ny));
++        moveMouse();
++    }
++
++    private void onVerticalUp(int k) {
++        if (mode != Mode.FOCUS || targets.isEmpty()) return;
++        if (vScrolled) {
++            vScrolled = false;
++            refreshTargets(350);
++            return;
++        }
++        if (!jump(k)) scroll(k == KeyEvent.KEYCODE_DPAD_UP ? 2 : -2);  // 这个方向没按钮了：滚两格
++    }
++
++    /** 跳到这个方向上最近的控件；没有就返回 false */
++    private boolean jump(int k) {
++        float cx = px, cy = py;
++        int best = -1;
++        double bestScore = Double.MAX_VALUE;
++        for (int i = 0; i < targets.size(); i++) {
++            if (i == focus) continue;
++            RectF r = targets.get(i);
++            float tx = r.centerX(), ty = r.centerY();
++            float dx = tx - cx, dy = ty - cy;
++            float main, side;
++            switch (k) {
++                case KeyEvent.KEYCODE_DPAD_UP: main = -dy; side = Math.abs(dx); break;
++                case KeyEvent.KEYCODE_DPAD_DOWN: main = dy; side = Math.abs(dx); break;
++                case KeyEvent.KEYCODE_DPAD_LEFT: main = -dx; side = Math.abs(dy); break;
++                default: main = dx; side = Math.abs(dy); break;
++            }
++            if (main < 6) continue;                 // 不在这个方向上
++            if (side > main * 2.2f + 40) continue;  // 太偏了
++            double score = main + side * 2.5;
++            if (score < bestScore) { bestScore = score; best = i; }
++        }
++        if (best < 0) return false;
++        setFocus(best);
++        return true;
++    }
++
++    private void setFocus(int i) {
++        focus = i;
++        RectF r = targets.get(i);
++        px = r.centerX();
++        py = r.centerY();
++        moveMouse();
++        frame.show(toView(r));
++    }
++
++    /** 电脑画面坐标 → 屏幕上视频区域里的坐标 */
++    private RectF toView(RectF r) {
++        View v = host.streamView();
++        float vw = v.getWidth(), vh = v.getHeight();
++        float sw = host.streamWidth(), sh = host.streamHeight();
++        float scale = Math.min(vw / sw, vh / sh);
++        float ox = v.getLeft() + (vw - sw * scale) / 2, oy = v.getTop() + (vh - sh * scale) / 2;
++        return new RectF(ox + r.left * scale, oy + r.top * scale, ox + r.right * scale, oy + r.bottom * scale);
++    }
++
++    // ---------------------------------------------------------------------------------------------
++    // 发给电脑
++
++    private NvConnection conn() { return host.connection(); }
++
++    private void moveMouse() {
++        NvConnection c = conn();
++        if (c != null) c.sendMousePosition((short) px, (short) py, (short) host.streamWidth(), (short) host.streamHeight());
++    }
++
++    private void click(byte button) {
++        NvConnection c = conn();
++        if (c == null) return;
++        moveMouse();
++        c.sendMouseButtonDown(button);
++        ui.postDelayed(() -> { NvConnection c2 = conn(); if (c2 != null) c2.sendMouseButtonUp(button); }, 40);
++    }
++
++    private void scroll(int clicks) {
++        NvConnection c = conn();
++        if (c == null) return;
++        moveMouse();
++        c.sendMouseHighResScroll((short) (clicks * 120));
++        refreshTargets(600);
++    }
++
++    /** 连续滚动用：不每次都去刷新按钮位置，松开时再刷新 */
++    private void scrollRaw(int amount) {
++        NvConnection c = conn();
++        if (c == null) return;
++        moveMouse();
++        c.sendMouseHighResScroll((short) amount);
++    }
++
++    /** 按一组键：先按下修饰键，再按主键，反序松开 */
++    private void tap(int vk, int... mods) {
++        NvConnection c = conn();
++        if (c == null) return;
++        byte modFlags = 0;
++        for (int m : mods) {
++            c.sendKeyboardInput((short) (0x8000 | m), KeyboardPacket.KEY_DOWN, modFlags, (byte) 0);
++            if (m == VK_CONTROL) modFlags |= KeyboardPacket.MODIFIER_CTRL;
++            if (m == VK_SHIFT) modFlags |= KeyboardPacket.MODIFIER_SHIFT;
++            if (m == VK_MENU) modFlags |= KeyboardPacket.MODIFIER_ALT;
++            if (m == VK_LWIN) modFlags |= KeyboardPacket.MODIFIER_META;
++        }
++        c.sendKeyboardInput((short) (0x8000 | vk), KeyboardPacket.KEY_DOWN, modFlags, (byte) 0);
++        c.sendKeyboardInput((short) (0x8000 | vk), KeyboardPacket.KEY_UP, modFlags, (byte) 0);
++        for (int i = mods.length - 1; i >= 0; i--) {
++            c.sendKeyboardInput((short) (0x8000 | mods[i]), KeyboardPacket.KEY_UP, (byte) 0, (byte) 0);
++        }
++    }
++
++    private boolean isClaude() {
++        return foregroundExe.equals("claude.exe");
++    }
++
++    private boolean isChat() {
++        return foregroundExe.equals("claude.exe") || foregroundExe.startsWith("deepseek");
++    }
++
++    private boolean usesAltLeftBack() {
++        String e = foregroundExe;
++        return isChat() || e.equals("explorer.exe") || e.equals("chrome.exe") || e.equals("msedge.exe") || e.equals("firefox.exe")
++                || e.equals("360se.exe") || e.equals("qqbrowser.exe") || e.equals("quark.exe") || e.equals("brave.exe");
++    }
++
++    private void appBack() {
++        if (usesAltLeftBack()) {
++            tap(VK_LEFT, VK_MENU);
++            showHint("后退", 800);
++        } else {
++            tap(VK_ESCAPE);
++            showHint("Esc", 800);
++        }
++        refreshTargets(700);
++    }
++
++    private void sendText(String text, boolean enter) {
++        NvConnection c = conn();
++        if (c == null || text.isEmpty()) return;
++        // 优先让电脑粘贴（中文在 Claude、DeepSeek 里更可靠），电脑不支持再逐字输入
++        if (c.sendPasteText(text) != 0) c.sendUtf8Text(text);
++        if (enter) ui.postDelayed(() -> tap(VK_RETURN), 450);  // 电脑那边粘贴要一点时间
++        refreshTargets(800);
++    }
++
++    // ---------------------------------------------------------------------------------------------
++    // 电脑上的信息（后台线程）
++
++    private void pollWindows() {
++        if (stopped) return;
++        net.execute(() -> {
++            try {
++                JSONArray ws = new JSONObject(host.http().remoteDeskAction("GET", "windows", null)).optJSONArray("windows");
++                String exe = "";
++                if (ws != null) {
++                    for (int i = 0; i < ws.length(); i++) {
++                        JSONObject w = ws.getJSONObject(i);
++                        if (w.optBoolean("foreground")) { exe = w.optString("exe").toLowerCase(Locale.ROOT); break; }
++                    }
++                }
++                final String fg = exe;
++                ui.post(() -> {
++                    if (!fg.equals(foregroundExe)) {
++                        foregroundExe = fg;
++                        refreshTargets(300);
++                    }
++                });
++            } catch (Exception ex) {
++                LimeLog.warning("TV: windows failed " + ex);
++            }
++        });
++        ui.postDelayed(pollWindows, 2500);
++    }
++
++    /** 投影仪在画面上时，每 1.5 秒问一次电脑屏幕是不是还归自己；手机连上来接管了，就退到悬浮窗 */
++    private void pollOwner() {
++        if (stopped) return;
++        if (android.os.SystemClock.uptimeMillis() >= ownerCheckAfter) {
++            net.execute(() -> {
++                try {
++                    JSONObject j = new JSONObject(host.http().remoteDeskAction("GET", "owner", null));
++                    if (!j.optBoolean("mine", true) && j.optInt("sessions", 1) > 1) {
++                        LimeLog.info("TV: another device took the screen, stepping aside");
++                        ui.post(() -> { if (!stopped) host.stepAside(); });
++                    }
++                } catch (Exception ex) {
++                    LimeLog.warning("TV: owner failed " + ex);
++                }
++            });
++        }
++        ui.postDelayed(pollOwner, 1500);
++    }
++
++    /** 投影仪要回电脑屏幕：断开其他设备（手机），然后执行 after（发投影仪自己的屏幕大小） */
++    public void takeOver(Runnable after) {
++        ownerCheckAfter = android.os.SystemClock.uptimeMillis() + 5000;
++        net.execute(() -> {
++            try {
++                String r = host.http().remoteDeskAction("POST", "takeover", null);
++                LimeLog.info("TV: takeover " + r);
++            } catch (Exception ex) {
++                LimeLog.warning("TV: takeover failed " + ex);
++            }
++            if (after != null) after.run();
++        });
++    }
++
++    private void refreshTargets(long delayMs) {
++        final int gen = ++targetsGen;
++        ui.postDelayed(() -> {
++            if (stopped || gen != targetsGen || mode != Mode.FOCUS) return;
++            net.execute(() -> {
++                List<RectF> list = new ArrayList<>();
++                try {
++                    JSONObject j = new JSONObject(host.http().remoteDeskAction("GET", "targets", null));
++                    double mw = j.optDouble("mw", 0), mh = j.optDouble("mh", 0);
++                    JSONArray t = j.optJSONArray("t");
++                    if (t != null && mw > 0 && mh > 0) {
++                        float sx = (float) (host.streamWidth() / mw), sy = (float) (host.streamHeight() / mh);
++                        for (int i = 0; i + 3 < t.length(); i += 4) {
++                            float x = (float) t.getDouble(i), y = (float) t.getDouble(i + 1), w = (float) t.getDouble(i + 2), h = (float) t.getDouble(i + 3);
++                            if (w < 6 || h < 6) continue;
++                            list.add(new RectF(x * sx, y * sy, (x + w) * sx, (y + h) * sy));
++                        }
++                    }
++                } catch (Exception ex) {
++                    LimeLog.warning("TV: targets failed " + ex);
++                }
++                ui.post(() -> applyTargets(gen, list));
++            });
++        }, delayMs);
++    }
++
++    private void applyTargets(int gen, List<RectF> list) {
++        if (gen != targetsGen || mode != Mode.FOCUS) return;
++        targets.clear();
++        targets.addAll(list);
++        if (targets.isEmpty()) {
++            focus = -1;
++            frame.hide();
++            // 这个程序读不到控件（游戏、部分自绘界面）：方向键临时当光标用
++            showHint("这个窗口读不到按钮，方向键先当光标用", 2500);
++            return;
++        }
++        // 焦点放在离当前鼠标最近的控件上
++        int best = 0;
++        double bd = Double.MAX_VALUE;
++        for (int i = 0; i < targets.size(); i++) {
++            RectF r = targets.get(i);
++            double d = Math.hypot(r.centerX() - px, r.centerY() - py);
++            if (r.contains(px, py)) d = -1;
++            if (d < bd) { bd = d; best = i; }
++        }
++        focus = best;
++        frame.show(toView(targets.get(best)));
++    }
++
++    // ---------------------------------------------------------------------------------------------
++    // 界面：高亮框、提示、菜单、输入框
++
++    private int dp(float v) {
++        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, activity.getResources().getDisplayMetrics());
++    }
++
++    private void buildOverlay() {
++        ViewGroup root = activity.findViewById(android.R.id.content);
++        overlay = new FrameLayout(activity);
++        overlay.setClickable(false);
++        overlay.setFocusable(false);
++        root.addView(overlay, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++
++        frame = new FocusFrame(activity);
++        overlay.addView(frame, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++
++        hint = new TextView(activity);
++        hint.setTextColor(Color.WHITE);
++        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
++        hint.setPadding(dp(18), dp(8), dp(18), dp(8));
++        hint.setBackground(rounded(0xCC1C1C1E, dp(20)));
++        hint.setVisibility(View.GONE);
++        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
++                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
++        hp.topMargin = dp(24);
++        overlay.addView(hint, hp);
++    }
++
++    private static GradientDrawable rounded(int color, float radius) {
++        GradientDrawable g = new GradientDrawable();
++        g.setColor(color);
++        g.setCornerRadius(radius);
++        return g;
++    }
++
++    private void showHint(String text, long ms) {
++        hint.setText(text);
++        hint.setVisibility(View.VISIBLE);
++        ui.removeCallbacks(hideHint);
++        ui.postDelayed(hideHint, ms);
++    }
++
++    private GradientDrawable menuRowBg(boolean focused) {
++        GradientDrawable g = new GradientDrawable();
++        g.setColor(focused ? 0x40FFFFFF : 0x14FFFFFF);
++        g.setCornerRadius(dp(14));
++        if (focused) g.setStroke(dp(2), 0xE6FFFFFF);
++        return g;
++    }
++
++    private Button menuButton(String title, Runnable action) {
++        Button b = new Button(activity);
++        b.setText(title);
++        b.setAllCaps(false);
++        b.setTextColor(Color.WHITE);
++        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
++        b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
++        b.setPadding(dp(18), 0, dp(18), 0);
++        b.setStateListAnimator(null);
++        b.setFocusableInTouchMode(true);  // 不管系统处在哪种模式，按钮都能拿到选中
++        b.setBackground(menuRowBg(false));
++        b.setOnFocusChangeListener((v, f) -> v.setBackground(menuRowBg(f)));
++        b.setOnClickListener(v -> action.run());
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
++        lp.topMargin = dp(8);
++        b.setLayoutParams(lp);
++        return b;
++    }
++
++    private TextView menuTitle(String text) {
++        TextView t = new TextView(activity);
++        t.setText(text);
++        t.setTextColor(0x99FFFFFF);
++        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
++        t.setPadding(dp(6), dp(14), 0, 0);
++        return t;
++    }
++
++    private void showMenu() {
++        hideMenu();
++        LinearLayout list = new LinearLayout(activity);
++        list.setOrientation(LinearLayout.VERTICAL);
++        list.setPadding(dp(22), dp(20), dp(22), dp(22));
++
++        TextView title = new TextView(activity);
++        title.setText("工具");
++        title.setTextColor(Color.WHITE);
++        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
++        title.getPaint().setFakeBoldText(true);
++        list.addView(title);
++
++        menuButtons.clear();
++        // 按顺序往菜单里加：标题紧跟在它那组按钮上面
++        java.util.function.BiConsumer<String, Runnable> add = (label, action) -> {
++            Button b = menuButton(label, action);
++            menuButtons.add(b);
++            list.addView(b);
++        };
++
++        // 切换程序固定放第一个，打开菜单默认就选中它
++        add.accept("▦  切换程序", () -> { hideMenu(); showWindowList(); });
++
++        if (isChat()) {
++            String name = foregroundExe.equals("claude.exe") ? "Claude" : "DeepSeek";
++            list.addView(menuTitle(name + " 专用"));
++            add.accept("🎤  说话 / 打字，发给 " + name, () -> { hideMenu(); openTextInput(true); });
++            add.accept("⏎  发送（回车）", () -> { hideMenu(); tap(VK_RETURN); });
++            add.accept("↵  换行", () -> { hideMenu(); tap(VK_RETURN, VK_SHIFT); });
++            add.accept("✎  新对话", () -> { hideMenu(); tap('N', VK_CONTROL); refreshTargets(800); });
++            add.accept("■  停止生成", () -> { hideMenu(); tap(VK_ESCAPE); });
++            add.accept("⌨  回到输入框", () -> { hideMenu(); focusChatInput(); });
++        }
++
++        list.addView(menuTitle("操作"));
++        if (!isChat()) {
++            add.accept("🎤  说话 / 打字输入", () -> { hideMenu(); openTextInput(false); });
++        }
++        add.accept(mode == Mode.FOCUS ? "⇄  现在：跳按钮（换成光标）" : "⇄  现在：光标（换成跳按钮）", () -> { hideMenu(); toggleMode(); });
++        add.accept("▭  显示桌面", () -> {
++            hideMenu();
++            net.execute(() -> { try { host.http().remoteDeskAction("POST", "window", "op=show_desktop&hwnd=0"); } catch (Exception ignored) { } });
++            refreshTargets(900);
++        });
++        add.accept("⊞  开始菜单", () -> { hideMenu(); tap(VK_LWIN); refreshTargets(800); });
++        add.accept("⇥  切到下一个控件（Tab）", () -> { hideMenu(); tap(VK_TAB); });
++        add.accept("✕  断开连接", () -> { hideMenu(); confirmDisconnect(); });
++
++        ScrollView sv = new ScrollView(activity);
++        sv.setVerticalScrollBarEnabled(false);
++        sv.addView(list);
++        menu = new LinearLayout(activity);
++        menu.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++        GradientDrawable mbg = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{0xF2263378, 0xF2231C5E, 0xF2141A3A});
++        mbg.setCornerRadius(dp(26));
++        mbg.setStroke(dp(1), 0x33FFFFFF);
++        menu.setBackground(mbg);
++        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(400), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
++        lp.setMargins(0, dp(20), dp(20), dp(20));
++        overlay.addView(menu, lp);
++        menuButtons.get(0).requestFocus();
++    }
++
++    /** 在菜单的按钮之间上下移动选中项（到头了就停住） */
++    private void moveMenuFocus(int direction) {
++        View cur = menu.findFocus();
++        if (cur == null) {
++            if (!menuButtons.isEmpty()) menuButtons.get(0).requestFocus();
++            return;
++        }
++        int i = menuButtons.indexOf(cur);
++        if (i < 0) {
++            menuButtons.get(0).requestFocus();
++            return;
++        }
++        int next = direction == View.FOCUS_UP ? i - 1 : i + 1;
++        if (next >= 0 && next < menuButtons.size()) menuButtons.get(next).requestFocus();
++    }
++
++    private void hideMenu() {
++        if (menu != null) {
++            overlay.removeView(menu);
++            menu = null;
++            host.streamView().requestFocus();
++        }
++    }
++
++    private void toggleMode() {
++        mode = mode == Mode.FOCUS ? Mode.POINTER : Mode.FOCUS;
++        prefs.edit().putString("mode", mode == Mode.POINTER ? "pointer" : "focus").apply();
++        if (mode == Mode.POINTER) {
++            frame.hide();
++            showHint("光标模式：方向键移动鼠标，按住加速", 2500);
++        } else {
++            showHint("跳按钮模式：方向键在按钮之间跳", 2500);
++            refreshTargets(0);
++        }
++    }
++
++    /** Claude / DeepSeek：点一下窗口下方的输入框，让光标回到那里 */
++    private void focusChatInput() {
++        float w = host.streamWidth(), h = host.streamHeight();
++        px = w * 0.5f;
++        py = h * 0.88f;
++        click(MouseButtonPacket.BUTTON_LEFT);
++        showHint("已点到输入框", 1200);
++    }
++
++    private void showWindowList() {
++        net.execute(() -> {
++            List<String[]> items = new ArrayList<>();  // {标题, hwnd}
++            try {
++                JSONArray ws = new JSONObject(host.http().remoteDeskAction("GET", "windows", null)).optJSONArray("windows");
++                for (int i = 0; ws != null && i < ws.length(); i++) {
++                    JSONObject w = ws.getJSONObject(i);
++                    String t = w.optString("title");
++                    if (t.isEmpty()) t = w.optString("exe");
++                    items.add(new String[]{t + (w.optBoolean("minimized") ? "（已最小化）" : ""), w.optString("hwnd")});
++                }
++            } catch (Exception ex) {
++                LimeLog.warning("TV: windows failed " + ex);
++            }
++            ui.post(() -> {
++                if (items.isEmpty()) { showHint("没拿到窗口列表", 1500); return; }
++                String[] titles = new String[items.size()];
++                for (int i = 0; i < titles.length; i++) titles[i] = items.get(i)[0];
++                TvDialog d = new TvDialog(activity).width(640).title("切换程序");
++                for (String[] it : items) {
++                    final String hwnd = it[1];
++                    d.item(it[0], () -> {
++                        net.execute(() -> { try { host.http().remoteDeskAction("POST", "activate", "hwnd=" + hwnd); } catch (Exception ignored) { } });
++                        refreshTargets(900);
++                    });
++                }
++                d.showIt();
++            });
++        });
++    }
++
++    /** 输入框：用搜狗输入法打字或按语音键说话，确定后打进电脑 */
++    private void openTextInput(boolean chat) {
++        if (chat || isChat()) focusChatInput();
++        EditText edit = new EditText(activity);
++        edit.setHint(isChat() ? "说话或打字，发给 " + (foregroundExe.equals("claude.exe") ? "Claude" : "DeepSeek") : "说话或打字，打到电脑上");
++        edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
++        edit.setImeOptions(EditorInfo.IME_ACTION_DONE);
++        edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
++        edit.setTextColor(Color.WHITE);
++        edit.setHintTextColor(0x88FFFFFF);
++        edit.setPadding(dp(18), dp(14), dp(18), dp(14));
++        edit.setMinHeight(dp(64));
++        GradientDrawable eb = new GradientDrawable();
++        eb.setColor(0x26FFFFFF);
++        eb.setCornerRadius(dp(14));
++        eb.setStroke(dp(2), 0x66FFFFFF);
++        edit.setBackground(eb);
++        boolean autoSend = isChat();
++        TvDialog d = new TvDialog(activity).width(720)
++                .title(isChat() ? "发消息给 " + (foregroundExe.equals("claude.exe") ? "Claude" : "DeepSeek") : "输入文字")
++                .message("按住遥控器的语音键说话，或者用键盘打字")
++                .view(edit)
++                .button("取消", false, null)
++                .button(autoSend ? "只输入不发送" : "输入并回车", false, () -> sendText(edit.getText().toString(), !autoSend))
++                .button(autoSend ? "发送" : "打进电脑", true, () -> sendText(edit.getText().toString(), autoSend));
++        d.focus(edit);
++        d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
++        InputMethodManager imm = (InputMethodManager) activity.getSystemService(Context.INPUT_METHOD_SERVICE);
++
++        // 说完话：文字停住 0.6 秒，就收起键盘，焦点落到“发送”上，确认键直接发
++        final boolean[] spoken = {false};
++        final Runnable settle = () -> {
++            Editable t = edit.getText();
++            LimeLog.info("TV voice settle len=" + t.length() + " composing=" + BaseInputConnection.getComposingSpanStart(t) + " showing=" + d.isShowing());
++            if (!d.isShowing() || t.length() == 0) return;
++            spoken[0] = false;
++            // 对话框设的是“键盘总是显示”，先改成隐藏，不然焦点一变输入法又弹回来
++            d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
++            if (imm != null) {
++                imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
++                imm.hideSoftInputFromWindow(d.getWindow().getDecorView().getWindowToken(), 0);
++            }
++            View send = d.buttonAt(2);
++            if (send != null) {
++                send.setFocusable(true);
++                send.requestFocus();
++            }
++        };
++        edit.addTextChangedListener(new TextWatcher() {
++            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
++            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
++                int composing = s instanceof Editable ? BaseInputConnection.getComposingSpanStart((Editable) s) : -1;
++                // 一次进来好几个字，或输入法在框里边听边改：语音识别的结果
++                if (count - before >= 2 || composing != -1 || count >= 2) spoken[0] = true;
++            }
++            @Override public void afterTextChanged(Editable s) {
++                ui.removeCallbacks(settle);
++                if (spoken[0]) ui.postDelayed(settle, 600);  // 搜狗松键后每 40ms 吐一个字，停 0.6 秒就是说完了
++            }
++        });
++        // 焦点在按钮上时再按语音键：回到输入框接着说
++        d.setOnKeyListener((di, keyCode, ev) -> {
++            if (keyCode == KeyEvent.KEYCODE_VOICE_ASSIST && ev.getAction() == KeyEvent.ACTION_DOWN && ev.getRepeatCount() == 0 && !edit.hasFocus()) {
++                d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
++                edit.requestFocus();
++                edit.setSelection(edit.length());
++                if (imm != null) imm.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT);
++                return true;
++            }
++            return false;
++        });
++        d.setOnDismissListener(di -> ui.removeCallbacks(settle));
++        d.showIt();
++        edit.requestFocus();
++        ui.postDelayed(() -> {
++            if (imm != null) imm.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT);
++        }, 200);
++    }
++
++    private void confirmDisconnect() {
++        TvDialog d = new TvDialog(activity)
++                .title("断开远程？")
++                .message("电脑上打开的程序不受影响，下次连上还在。")
++                .button("断开", false, host::disconnect)
++                .button("继续用", true, null);
++        d.showIt();
++    }
++
++    /** 跳按钮模式的高亮框 */
++    private static class FocusFrame extends View {
++        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private RectF rect;
++
++        FocusFrame(Context c) {
++            super(c);
++            stroke.setStyle(Paint.Style.STROKE);
++            stroke.setColor(0xFF0A84FF);
++            stroke.setStrokeWidth(5);
++            fill.setColor(0x220A84FF);
++            setFocusable(false);
++        }
++
++        void show(RectF r) {
++            rect = new RectF(r.left - 6, r.top - 6, r.right + 6, r.bottom + 6);
++            invalidate();
++        }
++
++        void hide() {
++            rect = null;
++            invalidate();
++        }
++
++        @Override
++        protected void onDraw(Canvas c) {
++            if (rect == null) return;
++            c.drawRoundRect(rect, 12, 12, fill);
++            c.drawRoundRect(rect, 12, 12, stroke);
++        }
++    }
++}
+diff --git a/app/src/main/java/com/remotedesk/tv/TvSession.java b/app/src/main/java/com/remotedesk/tv/TvSession.java
+new file mode 100644
+index 0000000..788d7ed
+--- /dev/null
++++ b/app/src/main/java/com/remotedesk/tv/TvSession.java
+@@ -0,0 +1,98 @@
++package com.remotedesk.tv;
++
++import android.content.Context;
++import android.content.Intent;
++import android.graphics.Bitmap;
++import android.os.Handler;
++import android.os.Looper;
++
++/**
++ * 远程画面在后台时的状态：用户按主页键或去了别的应用，电脑上的程序都还在（服务端保留着会话），
++ * 投影仪上留一个悬浮入口，双击主页键或从桌面再点开“远程桌面 TV”，直接接回刚才的画面。
++ */
++public final class TvSession {
++
++    public interface Listener {
++        void onAwayChanged(boolean away);
++    }
++
++    private static String note = "";     // 为什么在后台（比如“手机正在使用电脑”），显示在悬浮窗上
++    private static Intent lastStream;    // 上次串流用的 Intent（带着电脑地址、证书、程序）
++    private static String pcName = "";
++    private static boolean away;
++    private static Bitmap thumbnail;     // 离开时电脑画面的缩略图
++    private static Listener listener;
++    private static final Handler ui = new Handler(Looper.getMainLooper());
++
++    private TvSession() { }
++
++    /** 串流开始（Game 创建时） */
++    public static void streamStarted(Intent streamIntent, String name) {
++        lastStream = new Intent(streamIntent);
++        pcName = name != null ? name : "";
++        setAway(false);
++    }
++
++    /** 离开远程画面：电脑上的会话留着 */
++    public static void leftStream(Bitmap thumb) {
++        if (thumb != null) thumbnail = thumb;
++        setAway(true);
++    }
++
++    /** 从后台回到画面（连接一直在，没重连） */
++    public static void returned() {
++        note = "";
++        setAway(false);
++    }
++
++    public static void setNote(String n) { note = n != null ? n : ""; }
++
++    public static String note() { return note; }
++
++    /** 远程画面正在前台 */
++    private static boolean foreground;
++
++    public static void setForeground(boolean f) { foreground = f; }
++
++    public static boolean isForeground() { return foreground; }
++
++    /** 主动断开：不再留入口 */
++    public static void ended() {
++        note = "";
++        thumbnail = null;
++        setAway(false);
++    }
++
++    public static void setThumbnail(Bitmap thumb) {
++        thumbnail = thumb;
++        if (away && listener != null) ui.post(() -> { if (listener != null) listener.onAwayChanged(away); });
++    }
++
++    public static boolean isAway() { return away && lastStream != null; }
++
++    public static Bitmap thumbnail() { return thumbnail; }
++
++    public static String pcName() { return pcName; }
++
++    public static void setListener(Listener l) {
++        listener = l;
++        if (l != null) l.onAwayChanged(isAway());
++    }
++
++    /** 回到远程画面 */
++    public static boolean resume(Context c) {
++        if (!isAway()) return false;
++        Intent i = new Intent(lastStream);
++        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
++        c.startActivity(i);
++        return true;
++    }
++
++    private static void setAway(boolean a) {
++        away = a;
++        if (listener != null) {
++            final boolean v = isAway();
++            ui.post(() -> { if (listener != null) listener.onAwayChanged(v); });
++        }
++    }
++}
+diff --git a/app/src/main/java/com/remotedesk/tv/TvSettingsActivity.java b/app/src/main/java/com/remotedesk/tv/TvSettingsActivity.java
+new file mode 100644
+index 0000000..57fae55
+--- /dev/null
++++ b/app/src/main/java/com/remotedesk/tv/TvSettingsActivity.java
+@@ -0,0 +1,290 @@
++package com.remotedesk.tv;
++
++import android.app.Activity;
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.graphics.Color;
++import android.graphics.drawable.GradientDrawable;
++import android.os.Bundle;
++import android.preference.PreferenceManager;
++import android.provider.Settings;
++import android.view.Gravity;
++import android.view.View;
++import android.widget.FrameLayout;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.TextView;
++
++import com.limelight.BuildConfig;
++import com.limelight.preferences.PreferenceConfiguration;
++
++/**
++ * 远程桌面 TV 的设置：只留投影仪上用得到的（画面、声音、遥控器），和 iPhone 版一样的分组列表样式。
++ * 写的是 Moonlight 原来的设置项，串流时照常读取。
++ */
++public class TvSettingsActivity extends Activity {
++
++    private SharedPreferences prefs;
++    private SharedPreferences tvPrefs;
++    private LinearLayout list;
++
++    private static final String[] RES_VALUES = {"1280x720", "1920x1080", "2560x1440", "3840x2160"};
++    private static final String[] RES_NAMES = {"1280 × 720", "1920 × 1080", "2560 × 1440", "3840 × 2160（4K）"};
++    private static final String[] RES_SUBS = {"最流畅，网络一般时选它", "推荐：和投影仪一样清楚", "字更细腻，需要好一点的网络", "电脑和网络都要很好"};
++
++    private int dp(float v) { return TvTheme.dp(this, v); }
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        prefs = PreferenceManager.getDefaultSharedPreferences(this);
++        tvPrefs = getSharedPreferences("remotedesk_tv", Context.MODE_PRIVATE);
++
++        FrameLayout root = new FrameLayout(this);
++        root.addView(new TvTheme.Background(this), new FrameLayout.LayoutParams(-1, -1));
++
++        ScrollView sv = new ScrollView(this);
++        sv.setVerticalScrollBarEnabled(false);
++        sv.setClipToPadding(false);
++        root.addView(sv, new FrameLayout.LayoutParams(dp(720), -1, Gravity.CENTER_HORIZONTAL));
++
++        list = new LinearLayout(this);
++        list.setOrientation(LinearLayout.VERTICAL);
++        list.setPadding(dp(12), dp(36), dp(12), dp(48));
++        list.setClipChildren(false);
++        list.setClipToPadding(false);  // 选中的行会稍微放大，别把白边切掉
++        sv.addView(list);
++
++        setContentView(root);
++        render();
++    }
++
++    private void render() {
++        View focused = getCurrentFocus();
++        Object focusTag = focused != null ? focused.getTag() : null;
++        list.removeAllViews();
++
++        TextView title = text("设置", 32, Color.WHITE, true);
++        list.addView(title);
++        TextView sub = text("按返回键回到首页，改动马上保存，下次连接时生效", 14, TvTheme.TEXT_SUB, false);
++        sub.setPadding(0, dp(4), 0, dp(10));
++        list.addView(sub);
++
++        // 画面
++        group("画面");
++        String res = prefs.getString("list_resolution", "1920x1080");
++        row("res", "分辨率", resName(res), this::pickResolution);
++        row("fps", "帧率", prefs.getString("list_fps", "60") + " 帧 / 秒", this::pickFps);
++        row("quality", "画质", qualityName(), this::pickQuality);
++        row("codec", "视频格式", codecName(), this::pickCodec);
++        toggle("stretch", "画面铺满屏幕", "比例不同时拉伸填满，不留黑边", "checkbox_stretch_video", false);
++
++        // 声音
++        group("声音");
++        boolean hostAudio = prefs.getBoolean("checkbox_host_audio", false);
++        row("audio", "声音从哪里放", hostAudio ? "电脑" : "投影仪", () -> {
++            prefs.edit().putBoolean("checkbox_host_audio", !hostAudio).apply();
++            render();
++        });
++
++        // 遥控器
++        group("遥控器");
++        boolean pointer = "pointer".equals(tvPrefs.getString("mode", "focus"));
++        row("mode", "方向键默认", pointer ? "移动光标" : "在按钮之间跳", () -> {
++            tvPrefs.edit().putString("mode", pointer ? "focus" : "pointer").apply();
++            render();
++        });
++        toggle("perf", "显示网速和延迟", "画面左上角显示一行连接信息", "checkbox_enable_perf_overlay", false);
++
++        // 关于
++        group("关于");
++        info("这台投影仪", TvPairServer.deviceName(this));
++        info("悬浮入口", floatEnabled() ? "已开启（双击主页键回到电脑）" : "未开启");
++        info("版本", BuildConfig.VERSION_NAME);
++
++        if (focusTag != null) {
++            View again = list.findViewWithTag(focusTag);
++            if (again != null) again.requestFocus();
++        } else if (list.getChildCount() > 3) {
++            View first = list.findViewWithTag("res");
++            if (first != null) first.requestFocus();
++        }
++    }
++
++    // ---------------------------------------------------------------------------------------------
++
++    private TextView text(String s, float sp, int color, boolean bold) {
++        TextView t = new TextView(this);
++        t.setText(s);
++        t.setTextSize(sp);
++        t.setTextColor(color);
++        if (bold) t.getPaint().setFakeBoldText(true);
++        return t;
++    }
++
++    private void group(String name) {
++        TextView g = text(name, 14, TvTheme.TEXT_FAINT, false);
++        g.setPadding(dp(8), dp(24), 0, dp(8));
++        list.addView(g);
++    }
++
++    private GradientDrawable rowBg(boolean focused) {
++        GradientDrawable g = new GradientDrawable();
++        g.setColor(focused ? 0x3DFFFFFF : 0x1AFFFFFF);
++        g.setCornerRadius(dp(16));
++        g.setStroke(dp(focused ? 3 : 1), focused ? 0xE6FFFFFF : 0x22FFFFFF);
++        return g;
++    }
++
++    private LinearLayout baseRow(String tag, String label, String sub, boolean focusable) {
++        LinearLayout r = new LinearLayout(this);
++        r.setTag(tag);
++        r.setGravity(Gravity.CENTER_VERTICAL);
++        r.setPadding(dp(22), dp(14), dp(22), dp(14));
++        r.setBackground(rowBg(false));
++        r.setFocusable(focusable);
++        if (focusable) {
++            r.setOnFocusChangeListener((v, f) -> {
++                v.setBackground(rowBg(f));
++                v.animate().scaleX(f ? 1.02f : 1f).scaleY(f ? 1.02f : 1f).setDuration(120).start();
++            });
++        }
++        LinearLayout texts = new LinearLayout(this);
++        texts.setOrientation(LinearLayout.VERTICAL);
++        texts.addView(text(label, 17, Color.WHITE, false));
++        if (sub != null) {
++            TextView s = text(sub, 13, TvTheme.TEXT_FAINT, false);
++            s.setPadding(0, dp(2), 0, 0);
++            texts.addView(s);
++        }
++        r.addView(texts, new LinearLayout.LayoutParams(0, -2, 1));
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
++        lp.topMargin = dp(8);
++        list.addView(r, lp);
++        return r;
++    }
++
++    private void row(String tag, String label, String value, Runnable onClick) {
++        LinearLayout r = baseRow(tag, label, null, true);
++        TextView v = text(value + "   ›", 16, TvTheme.TEXT_SUB, false);
++        r.addView(v);
++        r.setOnClickListener(x -> onClick.run());
++    }
++
++    private void toggle(String tag, String label, String sub, String key, boolean def) {
++        boolean on = prefs.getBoolean(key, def);
++        LinearLayout r = baseRow(tag, label, sub, true);
++        TextView pill = text(on ? "开" : "关", 15, on ? Color.WHITE : TvTheme.TEXT_SUB, true);
++        pill.setGravity(Gravity.CENTER);
++        GradientDrawable g = on
++                ? new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{TvTheme.ORANGE_A, TvTheme.ORANGE_B})
++                : new GradientDrawable();
++        if (!on) g.setColor(0x26FFFFFF);
++        g.setCornerRadius(dp(16));
++        pill.setBackground(g);
++        r.addView(pill, new LinearLayout.LayoutParams(dp(64), dp(32)));
++        r.setOnClickListener(x -> {
++            prefs.edit().putBoolean(key, !on).apply();
++            render();
++        });
++    }
++
++    private void info(String label, String value) {
++        LinearLayout r = baseRow("info-" + label, label, null, false);
++        r.addView(text(value, 15, TvTheme.TEXT_SUB, false));
++    }
++
++    // ---------------------------------------------------------------------------------------------
++
++    private static String resName(String v) {
++        for (int i = 0; i < RES_VALUES.length; i++) if (RES_VALUES[i].equals(v)) return RES_NAMES[i];
++        return v.replace("x", " × ");
++    }
++
++    private void pickResolution() {
++        String cur = prefs.getString("list_resolution", "1920x1080");
++        TvDialog d = new TvDialog(this).title("分辨率").message("电脑上远程用的屏幕会改成这个大小。投影仪是 1920 × 1080。");
++        for (int i = 0; i < RES_VALUES.length; i++) {
++            final String v = RES_VALUES[i];
++            d.item(RES_NAMES[i], RES_SUBS[i], v.equals(cur), () -> {
++                prefs.edit().putString("list_resolution", v).apply();
++                applyQuality();
++                render();
++            });
++        }
++        d.showIt();
++    }
++
++    private void pickFps() {
++        String cur = prefs.getString("list_fps", "60");
++        new TvDialog(this).title("帧率")
++                .item("60 帧 / 秒", "推荐：滚动和鼠标更顺", "60".equals(cur), () -> { prefs.edit().putString("list_fps", "60").apply(); applyQuality(); render(); })
++                .item("30 帧 / 秒", "省一半流量，网络不好时用", "30".equals(cur), () -> { prefs.edit().putString("list_fps", "30").apply(); applyQuality(); render(); })
++                .showIt();
++    }
++
++    private String quality() {
++        return prefs.getString("remotedesk_quality", "auto");
++    }
++
++    private String qualityName() {
++        switch (quality()) {
++            case "low": return "省流量";
++            case "high": return "高画质";
++            default: return "自动（推荐）";
++        }
++    }
++
++    private void pickQuality() {
++        String q = quality();
++        new TvDialog(this).title("画质")
++                .item("自动（推荐）", "按分辨率和帧率自动选码率", "auto".equals(q), () -> setQuality("auto"))
++                .item("省流量", "码率约为自动的六成，网络一般时更稳", "low".equals(q), () -> setQuality("low"))
++                .item("高画质", "码率约为自动的 1.6 倍，文字更清楚，要求好网络", "high".equals(q), () -> setQuality("high"))
++                .showIt();
++    }
++
++    private void setQuality(String q) {
++        prefs.edit().putString("remotedesk_quality", q).apply();
++        applyQuality();
++        render();
++    }
++
++    /** 画质换算成码率（自动就不存，让 Moonlight 按分辨率和帧率算） */
++    private void applyQuality() {
++        String q = quality();
++        if ("auto".equals(q)) {
++            prefs.edit().remove("seekbar_bitrate_kbps").apply();
++            return;
++        }
++        int def = PreferenceConfiguration.getDefaultBitrate(prefs.getString("list_resolution", "1920x1080"), prefs.getString("list_fps", "60"));
++        int kbps = "low".equals(q) ? (int) (def * 0.6) : Math.min((int) (def * 1.6), 150000);
++        prefs.edit().putInt("seekbar_bitrate_kbps", kbps).apply();
++    }
++
++    private String codecName() {
++        switch (prefs.getString("video_format", "auto")) {
++            case "neverh265": return "H.264";
++            case "forceh265": return "HEVC";
++            default: return "自动（推荐）";
++        }
++    }
++
++    private void pickCodec() {
++        String cur = prefs.getString("video_format", "auto");
++        new TvDialog(this).title("视频格式")
++                .item("自动（推荐）", "让投影仪和电脑自己选最合适的", "auto".equals(cur), () -> { prefs.edit().putString("video_format", "auto").apply(); render(); })
++                .item("HEVC", "同样码率下更清楚", "forceh265".equals(cur), () -> { prefs.edit().putString("video_format", "forceh265").apply(); render(); })
++                .item("H.264", "兼容最好，画面有问题时试试", "neverh265".equals(cur), () -> { prefs.edit().putString("video_format", "neverh265").apply(); render(); })
++                .showIt();
++    }
++
++    private boolean floatEnabled() {
++        try {
++            String s = Settings.Secure.getString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
++            return s != null && s.contains(getPackageName() + "/" + TvAccessService.class.getName());
++        } catch (Exception e) {
++            return false;
++        }
++    }
++}
+diff --git a/app/src/main/java/com/remotedesk/tv/TvTheme.java b/app/src/main/java/com/remotedesk/tv/TvTheme.java
+new file mode 100644
+index 0000000..6283bd0
+--- /dev/null
++++ b/app/src/main/java/com/remotedesk/tv/TvTheme.java
+@@ -0,0 +1,126 @@
++package com.remotedesk.tv;
++
++import android.content.Context;
++import android.graphics.Canvas;
++import android.graphics.Color;
++import android.graphics.LinearGradient;
++import android.graphics.Paint;
++import android.graphics.RadialGradient;
++import android.graphics.RectF;
++import android.graphics.Shader;
++import android.graphics.drawable.GradientDrawable;
++import android.util.TypedValue;
++import android.view.View;
++
++/** 和 iPhone 版一样的外观：深蓝紫渐变背景、毛玻璃卡片、橙色主按钮、蓝紫色显示器图标 */
++public final class TvTheme {
++
++    public static final int TEXT = Color.WHITE;
++    public static final int TEXT_SUB = 0xFFB4C0E0;
++    public static final int TEXT_FAINT = 0xFF8592B8;
++    public static final int CARD = 0x1FFFFFFF;
++    public static final int CARD_LINE = 0x2EFFFFFF;
++    public static final int ORANGE_A = 0xFFFFA23A;
++    public static final int ORANGE_B = 0xFFFF6A4D;
++    public static final int GREEN = 0xFF3DDC84;
++    public static final int AMBER = 0xFFFFB547;
++
++    private TvTheme() { }
++
++    public static int dp(Context c, float v) {
++        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, c.getResources().getDisplayMetrics());
++    }
++
++    public static GradientDrawable rounded(int color, float radiusPx) {
++        GradientDrawable g = new GradientDrawable();
++        g.setColor(color);
++        g.setCornerRadius(radiusPx);
++        return g;
++    }
++
++    public static GradientDrawable card(Context c, boolean focused) {
++        GradientDrawable g = new GradientDrawable();
++        g.setColor(focused ? 0x33FFFFFF : CARD);
++        g.setCornerRadius(dp(c, 24));
++        g.setStroke(dp(c, focused ? 3 : 1), focused ? 0xE6FFFFFF : CARD_LINE);
++        return g;
++    }
++
++    public static GradientDrawable orangeButton(Context c) {
++        GradientDrawable g = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{ORANGE_A, ORANGE_B});
++        g.setCornerRadius(dp(c, 16));
++        return g;
++    }
++
++    public static GradientDrawable pill(Context c, int color) {
++        GradientDrawable g = new GradientDrawable();
++        g.setColor((color & 0x00FFFFFF) | 0x29000000);
++        g.setCornerRadius(dp(c, 12));
++        return g;
++    }
++
++    /** 整页背景：深色渐变 + 左下青色、右侧紫色两团柔光 */
++    public static class Background extends View {
++        private final Paint base = new Paint();
++        private final Paint glowA = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint glowB = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint glowC = new Paint(Paint.ANTI_ALIAS_FLAG);
++
++        public Background(Context c) {
++            super(c);
++        }
++
++        @Override
++        protected void onSizeChanged(int w, int h, int ow, int oh) {
++            base.setShader(new LinearGradient(0, 0, w, h, new int[]{0xFF1C2A72, 0xFF20195A, 0xFF0A0F26}, new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
++            glowA.setShader(new RadialGradient(w * 0.72f, h * 0.38f, w * 0.38f, 0x806A3FE0, 0x006A3FE0, Shader.TileMode.CLAMP));
++            glowB.setShader(new RadialGradient(w * 0.12f, h * 0.92f, w * 0.32f, 0x661E9BB8, 0x001E9BB8, Shader.TileMode.CLAMP));
++            glowC.setShader(new RadialGradient(w * 0.18f, h * 0.12f, w * 0.30f, 0x553D6BFF, 0x003D6BFF, Shader.TileMode.CLAMP));
++        }
++
++        @Override
++        protected void onDraw(Canvas c) {
++            c.drawRect(0, 0, getWidth(), getHeight(), base);
++            c.drawRect(0, 0, getWidth(), getHeight(), glowC);
++            c.drawRect(0, 0, getWidth(), getHeight(), glowA);
++            c.drawRect(0, 0, getWidth(), getHeight(), glowB);
++        }
++    }
++
++    /** 显示器图标：白色外框、蓝紫渐变屏幕、底座（和 iPhone 版的电脑图标一样） */
++    public static class Monitor extends View {
++        private final Paint frame = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint screen = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private final Paint window = new Paint(Paint.ANTI_ALIAS_FLAG);
++        private boolean dim;
++
++        public Monitor(Context c) {
++            super(c);
++            frame.setColor(Color.WHITE);
++            window.setColor(0x66FFFFFF);
++        }
++
++        public void setDim(boolean d) {
++            dim = d;
++            setAlpha(d ? 0.45f : 1f);
++        }
++
++        @Override
++        protected void onSizeChanged(int w, int h, int ow, int oh) {
++            screen.setShader(new LinearGradient(0, 0, w, h * 0.7f, 0xFF4E8BFF, 0xFF7A4DF5, Shader.TileMode.CLAMP));
++        }
++
++        @Override
++        protected void onDraw(Canvas c) {
++            float w = getWidth(), h = getHeight();
++            float bodyH = h * 0.72f;
++            float r = w * 0.08f;
++            c.drawRoundRect(new RectF(0, 0, w, bodyH), r, r, frame);
++            float in = w * 0.06f;
++            c.drawRoundRect(new RectF(in, in, w - in, bodyH - in), r * 0.6f, r * 0.6f, screen);
++            c.drawRoundRect(new RectF(w * 0.17f, bodyH * 0.22f, w * 0.55f, bodyH * 0.48f), r * 0.4f, r * 0.4f, window);
++            c.drawRect(w * 0.42f, bodyH, w * 0.58f, h * 0.88f, frame);
++            c.drawRoundRect(new RectF(w * 0.26f, h * 0.86f, w * 0.74f, h), h * 0.07f, h * 0.07f, frame);
++        }
++    }
++}
+diff --git a/app/src/main/jni/Application.mk b/app/src/main/jni/Application.mk
+index 3d31483..c877626 100644
+--- a/app/src/main/jni/Application.mk
++++ b/app/src/main/jni/Application.mk
+@@ -5,3 +5,6 @@ APP_PLATFORM := android-21
+ 
+ # We support 16KB pages
+ APP_SUPPORT_FLEXIBLE_PAGE_SIZES := true
++
++# 远程桌面 TV：投影仪（Amlogic Cortex-A9）只有 32 位
++APP_ABI := armeabi-v7a
+diff --git a/app/src/main/jni/moonlight-core/simplejni.c b/app/src/main/jni/moonlight-core/simplejni.c
+index eef1c5e..b66798a 100644
+--- a/app/src/main/jni/moonlight-core/simplejni.c
++++ b/app/src/main/jni/moonlight-core/simplejni.c
+@@ -112,6 +112,20 @@ Java_com_limelight_nvstream_jni_MoonBridge_sendMouseHighResHScroll(JNIEnv *env,
+     LiSendHighResHScrollEvent(scrollAmount);
+ }
+ 
++JNIEXPORT jint JNICALL
++Java_com_limelight_nvstream_jni_MoonBridge_sendDisplayResize(JNIEnv *env, jclass clazz, jint width, jint height) {
++    return LiSendDisplayResize((uint16_t)width, (uint16_t)height);
++}
++
++JNIEXPORT jint JNICALL
++Java_com_limelight_nvstream_jni_MoonBridge_sendPasteText(JNIEnv *env, jclass clazz, jbyteArray utf8) {
++    jsize len = (*env)->GetArrayLength(env, utf8);
++    jbyte* bytes = (*env)->GetByteArrayElements(env, utf8, NULL);
++    int ret = LiSendPasteText((const char*)bytes, (unsigned int)len);
++    (*env)->ReleaseByteArrayElements(env, utf8, bytes, JNI_ABORT);
++    return ret;
++}
++
+ JNIEXPORT void JNICALL
+ Java_com_limelight_nvstream_jni_MoonBridge_sendUtf8Text(JNIEnv *env, jclass clazz, jstring text) {
+     const char* utf8Text = (*env)->GetStringUTFChars(env, text, NULL);
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index b20e8be..5e09de2 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -303,4 +303,5 @@
+     <string name="analogscroll_none">None (both sticks move the mouse)</string>
+     <string name="analogscroll_right">Right analog stick</string>
+     <string name="analogscroll_left">Left analog stick</string>
++    <string name="tv_access_description">离开远程画面后，在投影画面角落留一个小窗，双击主页键回到电脑。不读取其他应用的内容。</string>
+ </resources>
+diff --git a/app/src/main/res/xml/tv_access_service.xml b/app/src/main/res/xml/tv_access_service.xml
+new file mode 100644
+index 0000000..b8b179a
+--- /dev/null
++++ b/app/src/main/res/xml/tv_access_service.xml
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- 悬浮入口：只要按键（双击主页键回远程）和悬浮层，不读别的应用的内容 -->
++<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
++    android:description="@string/tv_access_description"
++    android:accessibilityEventTypes="typeAnnouncement"
++    android:accessibilityFeedbackType="feedbackGeneric"
++    android:accessibilityFlags="flagRequestFilterKeyEvents"
++    android:canRequestFilterKeyEvents="true"
++    android:canRetrieveWindowContent="false"
++    android:notificationTimeout="1000" />
+diff --git a/gradle.properties b/gradle.properties
+index e021211..9a45b26 100644
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -16,4 +16,6 @@ org.gradle.jvmargs=-Xmx3072m
+ # When configured, Gradle will run in incubating parallel mode.
+ # This option should only be used with decoupled projects. More details, visit
+ # http://www.gradle.org/docs/current/userguide/multi_project_builds.html#sec:decoupled_projects
+-# org.gradle.parallel=true
+\ No newline at end of file
++# org.gradle.parallel=true
++# RemoteDesk TV: allow building from a folder whose path has non-ASCII characters
++android.overridePathCheck=true

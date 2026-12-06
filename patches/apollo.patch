@@ -106,7 +106,7 @@ index 1617b7c..1ff139d 100644
  
  }  // namespace mail
 diff --git a/src/nvhttp.cpp b/src/nvhttp.cpp
-index ef5f6fe..656e8f7 100644
+index ef5f6fe..d75a8db 100644
 --- a/src/nvhttp.cpp
 +++ b/src/nvhttp.cpp
 @@ -6,8 +6,14 @@
@@ -214,7 +214,76 @@ index ef5f6fe..656e8f7 100644
    nlohmann::json get_all_clients() {
      nlohmann::json named_cert_nodes = nlohmann::json::array();
      client_t &client = client_root;
-@@ -1484,7 +1530,9 @@ namespace nvhttp {
+@@ -1345,6 +1391,8 @@ namespace nvhttp {
+     rtsp_stream::launch_session_raise(launch_session);
+   }
+ 
++  void kicked_clear(const std::string &uuid);  // 定义在后面
++
+   void resume(bool &host_audio, resp_https_t response, req_https_t request) {
+     print_req<SunshineHTTPS>(request);
+ 
+@@ -1403,6 +1451,59 @@ namespace nvhttp {
+       launch_session->client_undo_cmds.clear();
+     }
+ 
++#ifdef _WIN32
++    // 远程桌面：接回会话的可能是另一台设备（投影仪 1920x1080 横屏、iPhone 竖屏 1320x2508 120Hz……）。
++    // 虚拟屏还是上一台设备的大小，开始推流前按这台设备要的大小和刷新率改过来，算法和新建会话时一样。
++    if (proc::proc.virtual_display && !proc::proc.display_name.empty() &&
++        launch_session->width > 0 && launch_session->height > 0) {
++      int scale = proc::proc.app_scale_factor() != 100 ? proc::proc.app_scale_factor() : launch_session->scale_factor;
++      int w = launch_session->width, h = launch_session->height;
++      if (scale > 0 && scale != 100) {
++        w = int(w * (scale / 100.0f)) & ~1;
++        h = int(h * (scale / 100.0f)) & ~1;
++      }
++      launch_session->width = w;
++      launch_session->height = h;
++      int fps = launch_session->fps ? launch_session->fps : 60000;
++      if (fps < 1000) {
++        fps *= 1000;
++      }
++      if (config::video.double_refreshrate) {
++        fps *= 2;
++      }
++      // Apollo 以 SYSTEM 身份运行：改显示设置前线程要先接到用户的桌面上，不然 Windows 会拒绝
++      platf::syncThreadDesktop();
++      // 换了一台设备：虚拟屏只有建它那台设备的分辨率，改大小改不过去，给这台设备换一块新屏
++      kicked_clear(named_cert_p->uuid);
++      if (proc::proc.swap_display_for(launch_session->unique_id, launch_session->device_name, w, h, launch_session->fps)) {
++        goto resume_display_done;
++      }
++      {
++      auto name = platf::from_utf8(proc::proc.display_name);
++      auto t0 = std::chrono::steady_clock::now();
++      // 只改大小（必要时转向），和串流中转屏一样；不重设刷新率：屏幕是上一台设备按它的刷新率建的，
++      // 强行套这台设备的刷新率（比如手机的 120Hz）Windows 会退回原来的模式，大小也跟着变回去
++      (void) fps;
++      auto res = VDISPLAY::applyOrientedResolution(name.c_str(), w, h);
++      DEVMODEW now {};
++      now.dmSize = sizeof(now);
++      EnumDisplaySettingsW(name.c_str(), ENUM_CURRENT_SETTINGS, &now);
++      BOOST_LOG(info) << "Resume: screen for ["sv << named_cert_p->name << "] wanted "sv << w << 'x' << h << ", now "sv << now.dmPelsWidth << 'x'
++                      << now.dmPelsHeight << " ("sv << res << ", "sv
++                      << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() << " ms, other devices "sv
++                      << rtsp_stream::session_count() << ')';
++      if (res == DISP_CHANGE_SUCCESSFUL) {
++        // 窗口跟着新大小重新摆一下（和串流中转屏一样）
++        std::thread([display = proc::proc.display_name]() {
++          std::this_thread::sleep_for(std::chrono::milliseconds(450));
++          window_control::refit_after_resize(display);
++        }).detach();
++      }
++      }
++    }
++  resume_display_done:
++#endif
++
+     if (config::input.enable_input_only_mode && current_appid == proc::input_only_app_id) {
+       launch_session->input_only = true;
+     }
+@@ -1484,7 +1585,9 @@ namespace nvhttp {
  
      rtsp_stream::terminate_sessions();
  
@@ -225,7 +294,7 @@ index ef5f6fe..656e8f7 100644
        proc::proc.terminate();
      }
  
-@@ -1628,6 +1676,825 @@ namespace nvhttp {
+@@ -1628,6 +1731,908 @@ namespace nvhttp {
      return;
    }
  
@@ -254,6 +323,89 @@ index ef5f6fe..656e8f7 100644
 +    }
 +
 +    return named_cert_p;
++  }
++
++  void write_json(resp_https_t &response, const std::string &body, SimpleWeb::StatusCode code);  // 定义在后面
++
++  // 远程桌面：被别的设备接管而断开的设备 → (时间, 接管它的设备名)。手机断线后自动重连前来问一下，
++  // 是被接管的就不重连（不然马上又把屏幕抢回去）。这台设备下次自己连上来时清掉。
++  static std::mutex kicked_mutex;
++  static std::map<std::string, std::pair<std::chrono::steady_clock::time_point, std::string>> kicked_devices;
++
++  void kicked_clear(const std::string &uuid) {
++    std::lock_guard lg {kicked_mutex};
++    kicked_devices.erase(uuid);
++  }
++
++  /** GET /actions/kicked — 是不是刚被别的设备接管断开的（不要求正在串流） */
++  void kickedStatus(resp_https_t response, req_https_t request) {
++    print_req<SunshineHTTPS>(request);
++    auto cert = get_verified_cert(request);
++    nlohmann::json j;
++    j["kicked"] = false;
++    {
++      std::lock_guard lg {kicked_mutex};
++      auto it = kicked_devices.find(cert->uuid);
++      if (it != kicked_devices.end() && std::chrono::steady_clock::now() - it->second.first < std::chrono::minutes(10)) {
++        j["kicked"] = true;
++        j["by"] = it->second.second;
++      }
++    }
++    write_json(response, j.dump(), SimpleWeb::StatusCode::success_ok);
++  }
++
++  /**
++   * RemoteDesk: GET /actions/owner — is the PC screen currently following the caller's size?
++   * The projector asks this while it is on screen: when a phone connects it takes the screen, and the
++   * projector steps aside into its floating badge (keeping its connection).
++   */
++  void displayOwner(resp_https_t response, req_https_t request) {
++    print_req<SunshineHTTPS>(request);
++    auto cert = verify_streaming_client(response, request, PERM::_allow_view, "Display Owner"sv);
++    if (!cert) {
++      return;
++    }
++    auto owner = stream::display_owner_uuid();
++    nlohmann::json j;
++    j["mine"] = owner.empty() || owner == cert->uuid;
++    j["sessions"] = rtsp_stream::get_all_session_uuids().size();
++    write_json(response, j.dump(), SimpleWeb::StatusCode::success_ok);
++  }
++
++  /**
++   * RemoteDesk: POST /actions/takeover — the caller comes back to its screen (the projector leaving its
++   * floating badge): every other connected device is disconnected, the caller then resizes the screen.
++   */
++  void takeOver(resp_https_t response, req_https_t request) {
++    print_req<SunshineHTTPS>(request);
++    auto cert = verify_streaming_client(response, request, PERM::display_resize, "Take Over"sv);
++    if (!cert) {
++      return;
++    }
++    int n = 0;
++    for (const auto &uuid : rtsp_stream::get_all_session_uuids()) {
++      if (uuid != cert->uuid) {
++        {
++          std::lock_guard lg {kicked_mutex};
++          kicked_devices[uuid] = {std::chrono::steady_clock::now(), cert->name};
++        }
++        if (find_and_stop_session(uuid, true)) {
++          n++;
++        }
++      }
++    }
++    // 屏幕换回这台设备自己的（大小是它连接时要的）
++    bool swapped = false;
++    if (auto me = rtsp_stream::find_session(cert->uuid)) {
++      int w = 0, h = 0, fps = 0;
++      stream::session::want_size(*me, w, h, fps);
++      swapped = proc::proc.swap_display_for(cert->uuid, cert->name.empty() ? "ApolloDisplay"s : cert->name, w, h, fps);
++    }
++    BOOST_LOG(info) << "Take over by ["sv << cert->name << "]: disconnected "sv << n << " other device(s), display "sv << (swapped ? "swapped"sv : "kept"sv);
++    nlohmann::json j;
++    j["ok"] = true;
++    j["disconnected"] = n;
++    write_json(response, j.dump(), SimpleWeb::StatusCode::success_ok);
 +  }
 +
 +  std::uint64_t parse_hwnd(const args_t &args) {
@@ -1051,7 +1203,7 @@ index ef5f6fe..656e8f7 100644
    void setup(const std::string &pkey, const std::string &cert) {
      conf_intern.pkey = pkey;
      conf_intern.servercert = cert;
-@@ -1728,6 +2595,25 @@ namespace nvhttp {
+@@ -1728,6 +2733,28 @@ namespace nvhttp {
      https_server.resource["^/cancel$"]["GET"] = cancel;
      https_server.resource["^/actions/clipboard$"]["GET"] = getClipboard;
      https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
@@ -1061,6 +1213,9 @@ index ef5f6fe..656e8f7 100644
 +    https_server.resource["^/actions/download$"]["GET"] = downloadFile;
 +#ifdef _WIN32
 +    https_server.resource["^/actions/windows$"]["GET"] = listWindows;
++    https_server.resource["^/actions/owner$"]["GET"] = displayOwner;
++    https_server.resource["^/actions/takeover$"]["POST"] = takeOver;
++    https_server.resource["^/actions/kicked$"]["GET"] = kickedStatus;
 +    https_server.resource["^/actions/activate$"]["POST"] = activateWindow;
 +    https_server.resource["^/actions/windowicon$"]["GET"] = windowIcon;
 +    https_server.resource["^/actions/displayscale$"]["GET"] = displayScale;
@@ -1077,7 +1232,7 @@ index ef5f6fe..656e8f7 100644
  
      https_server.config.reuse_address = true;
      https_server.config.address = net::af_to_any_address_string(address_family);
-@@ -1736,6 +2622,7 @@ namespace nvhttp {
+@@ -1736,6 +2763,7 @@ namespace nvhttp {
      http_server.default_resource["GET"] = not_found<SimpleWeb::HTTP>;
      http_server.resource["^/serverinfo$"]["GET"] = serverinfo<SimpleWeb::HTTP>;
      http_server.resource["^/pair$"]["GET"] = pair<SimpleWeb::HTTP>;
@@ -1151,7 +1306,7 @@ index dfb0b16..7ea77cb 100644
        // The DXGI factory from last time is still current, so no encoder changes have occurred.
        return false;
 diff --git a/src/platform/windows/virtual_display.cpp b/src/platform/windows/virtual_display.cpp
-index 7c64983..e84a5c7 100644
+index 7c64983..c360a72 100644
 --- a/src/platform/windows/virtual_display.cpp
 +++ b/src/platform/windows/virtual_display.cpp
 @@ -1,4 +1,7 @@
@@ -1162,7 +1317,7 @@ index 7c64983..e84a5c7 100644
  #include <iostream>
  #include <vector>
  #include <setupapi.h>
-@@ -309,6 +312,103 @@ LONG changeDisplaySettings(const wchar_t* deviceName, int width, int height, int
+@@ -309,6 +312,123 @@ LONG changeDisplaySettings(const wchar_t* deviceName, int width, int height, int
  }
  
  
@@ -1240,6 +1395,26 @@ index 7c64983..e84a5c7 100644
 +		return applyMode(deviceName, devMode, DMDO_90, w, h);
 +	}
 +
++	// 远程桌面：竖屏的新大小（手机接管投影仪建的横屏）。虚拟屏只提供横向的模式，直接设竖的 Windows 会说成功、
++	// 实际不变。照手机转屏的做法分两步：先设成同一对数字的横屏，再转 90 度。
++	if (h > w) {
++		auto r1 = applyMode(deviceName, devMode, DMDO_DEFAULT, h, w);
++		DEVMODEW now = {};
++		now.dmSize = sizeof(now);
++		if (r1 == DISP_CHANGE_SUCCESSFUL && EnumDisplaySettingsExW(deviceName, ENUM_CURRENT_SETTINGS, &now, 0) &&
++		    now.dmPelsWidth == h && now.dmPelsHeight == w) {
++			auto r2 = applyMode(deviceName, now, DMDO_90, w, h);
++			DEVMODEW after = {};
++			after.dmSize = sizeof(after);
++			if (r2 == DISP_CHANGE_SUCCESSFUL && EnumDisplaySettingsExW(deviceName, ENUM_CURRENT_SETTINGS, &after, 0) &&
++			    after.dmPelsWidth == w && after.dmPelsHeight == h) {
++				return DISP_CHANGE_SUCCESSFUL;
++			}
++		}
++		// 没成：重新读一下当前模式，走下面原来的办法
++		EnumDisplaySettingsExW(deviceName, ENUM_CURRENT_SETTINGS, &devMode, 0);
++	}
++
 +	// A different size altogether: prefer an unrotated mode, fall back to the sideways one.
 +	auto res = applyMode(deviceName, devMode, DMDO_DEFAULT, w, h);
 +	if (res != DISP_CHANGE_SUCCESSFUL) {
@@ -1266,19 +1441,22 @@ index 7c64983..e84a5c7 100644
  std::wstring getPrimaryDisplay() {
  	DISPLAY_DEVICEW displayDevice;
  	displayDevice.cb = sizeof(DISPLAY_DEVICE);
-@@ -327,6 +427,163 @@ std::wstring getPrimaryDisplay() {
+@@ -327,6 +447,191 @@ std::wstring getPrimaryDisplay() {
  	return primaryDeviceName;
  }
  
-+bool keepPhysicalDisplaysActive(const wchar_t* virtualName, const std::wstring& primaryBefore) {
++// 一次尝试：读当前布局、补上物理屏、关掉笔记本屏。saveToDatabase=false 时不写 Windows 的布局记忆（重试兜底用）
++static bool keepPhysicalOnce(const wchar_t* virtualName, const std::wstring& primaryBefore, bool saveToDatabase, std::wstring& note) {
 +	// 1. 把能显示的物理显示器全部重新接回桌面（扩展模式，各用各的分辨率）
 +	UINT32 np = 0, nm = 0;
 +	if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) != ERROR_SUCCESS) {
++		note += L"GetDisplayConfigBufferSizes(active) failed; ";
 +		return false;
 +	}
 +	std::vector<DISPLAYCONFIG_PATH_INFO> active(np);
 +	std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
-+	if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, active.data(), &nm, modes.data(), nullptr) != ERROR_SUCCESS) {
++	if (LONG q = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, active.data(), &nm, modes.data(), nullptr); q != ERROR_SUCCESS) {
++		note += L"QueryDisplayConfig(active)=" + std::to_wstring(q) + L"; ";
 +		return false;
 +	}
 +	active.resize(np);
@@ -1286,11 +1464,13 @@ index 7c64983..e84a5c7 100644
 +
 +	UINT32 ap = 0, am = 0;
 +	if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &ap, &am) != ERROR_SUCCESS) {
++		note += L"GetDisplayConfigBufferSizes(all) failed; ";
 +		return false;
 +	}
 +	std::vector<DISPLAYCONFIG_PATH_INFO> all(ap);
 +	std::vector<DISPLAYCONFIG_MODE_INFO> allModes(am);
-+	if (QueryDisplayConfig(QDC_ALL_PATHS, &ap, all.data(), &am, allModes.data(), nullptr) != ERROR_SUCCESS) {
++	if (LONG q = QueryDisplayConfig(QDC_ALL_PATHS, &ap, all.data(), &am, allModes.data(), nullptr); q != ERROR_SUCCESS) {
++		note += L"QueryDisplayConfig(all)=" + std::to_wstring(q) + L"; ";
 +		return false;
 +	}
 +	all.resize(ap);
@@ -1384,8 +1564,10 @@ index 7c64983..e84a5c7 100644
 +	}
 +
 +	if (added || removed) {
-+		LONG r = SetDisplayConfig((UINT32) result.size(), result.data(), (UINT32) modes.size(), modes.data(),
-+			SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
++		UINT32 flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | (saveToDatabase ? SDC_SAVE_TO_DATABASE : 0);
++		LONG r = SetDisplayConfig((UINT32) result.size(), result.data(), (UINT32) modes.size(), modes.data(), flags);
++		note += L"paths=" + std::to_wstring(result.size()) + L" added=" + std::to_wstring(added) + L" removed=" + std::to_wstring(removed) +
++		        L" save=" + std::to_wstring(saveToDatabase ? 1 : 0) + L" SetDisplayConfig=" + std::to_wstring(r) + L"; ";
 +		wprintf(L"[SUDOVDA] Re-activated %d physical display(s), turned off %d laptop panel(s): %ld\n", added, removed, r);
 +		if (r != ERROR_SUCCESS) {
 +			return false;
@@ -1424,17 +1606,67 @@ index 7c64983..e84a5c7 100644
 +		ChangeDisplaySettingsExW(virtualName, &vdm, NULL, CDS_UPDATEREGISTRY | CDS_NORESET, NULL);
 +		ChangeDisplaySettingsExW(NULL, NULL, NULL, 0, NULL);
 +	}
++	if (!added && !removed) {
++		note += L"nothing to change; ";
++	}
 +	return true;
++}
++
++bool keepPhysicalDisplaysActive(const wchar_t* virtualName, const std::wstring& primaryBefore, std::wstring* detail) {
++	// 虚拟屏刚建好时 Windows 往往还在重排屏幕，SetDisplayConfig 偶尔会失败（笔记本屏就关不掉）：
++	// 重新读一遍布局再试；最后一次不写布局记忆，减少和 Windows 自己保存的排列冲突
++	std::wstring note;
++	bool ok = false;
++	for (int attempt = 1; attempt <= 4 && !ok; attempt++) {
++		note += L"#" + std::to_wstring(attempt) + L" ";
++		ok = keepPhysicalOnce(virtualName, primaryBefore, attempt < 4, note);
++		if (!ok) {
++			Sleep(400 * attempt);
++		}
++	}
++	if (detail) {
++		*detail = note;
++	}
++	return ok;
 +}
 +
  bool setPrimaryDisplay(const wchar_t* primaryDeviceName) {
  	DEVMODEW primaryDevMode{};
  	if (!getDeviceSettings(primaryDeviceName, primaryDevMode)) {
+@@ -672,14 +977,26 @@ std::wstring createVirtualDisplay(
+ 	}
+ 
+ 	uint32_t retryInterval = 20;
++	uint32_t waited = 0;
++	bool extended = false;
+ 	wchar_t deviceName[CCHDEVICENAME]{};
+ 	while (!GetAddedDisplayName(output, deviceName)) {
+ 		Sleep(retryInterval);
+-		if (retryInterval > 320) {
++		waited += retryInterval;
++		// 远程桌面：Windows 对没见过的显示器组合（比如第一次连的新设备）可能套用“复制”模式，
++		// 新屏和电脑的屏共用一个画面、没有自己的名字。这时把桌面改成“扩展”再找它
++		if (!extended && waited >= 300) {
++			LONG r = SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
++			printf("[SUDOVDA] New virtual display has no name yet (duplicate mode?), switched to extend: %ld\n", r);
++			extended = true;
++			retryInterval = 50;
++			continue;
++		}
++		if (waited > 3000) {
+ 			printf("[SUDOVDA] Cannot get name for newly added virtual display!\n");
+ 			return std::wstring();
+ 		}
+-		retryInterval *= 2;
++		retryInterval = std::min<uint32_t>(retryInterval * 2, 400);
+ 	}
+ 
+ 	wprintf(L"[SUDOVDA] Virtual display added successfully: %ls\n", deviceName);
 diff --git a/src/platform/windows/virtual_display.h b/src/platform/windows/virtual_display.h
-index 4bb5a86..b239d82 100644
+index 4bb5a86..91e15cb 100644
 --- a/src/platform/windows/virtual_display.h
 +++ b/src/platform/windows/virtual_display.h
-@@ -25,6 +25,23 @@ namespace VDISPLAY {
+@@ -25,6 +25,24 @@ namespace VDISPLAY {
  	LONG getDeviceSettings(const wchar_t* deviceName, DEVMODEW& devMode);
  	LONG changeDisplaySettings(const wchar_t* deviceName, int width, int height, int refresh_rate);
  	LONG changeDisplaySettings2(const wchar_t* deviceName, int width, int height, int refresh_rate, bool bApplyIsolated=false);	
@@ -1454,7 +1686,8 @@ index 4bb5a86..b239d82 100644
 +	 * screen again, put the virtual display to the right of the PC's screens, and save this as the
 +	 * layout Windows remembers.
 +	 */
-+	bool keepPhysicalDisplaysActive(const wchar_t* virtualName, const std::wstring& primaryBefore);
++	// detail（可选）：每次尝试做了什么、Windows 返回的错误码，写进日志用
++	bool keepPhysicalDisplaysActive(const wchar_t* virtualName, const std::wstring& primaryBefore, std::wstring* detail = nullptr);
  	std::wstring getPrimaryDisplay();
  	bool setPrimaryDisplay(const wchar_t* primaryDeviceName);
  	bool getDisplayHDRByName(const wchar_t* displayName);
@@ -2418,7 +2651,7 @@ index 0000000..c2f181c
 +
 +}  // namespace window_control
 diff --git a/src/process.cpp b/src/process.cpp
-index d7d4af4..b22993e 100644
+index d7d4af4..241c226 100644
 --- a/src/process.cpp
 +++ b/src/process.cpp
 @@ -9,7 +9,9 @@
@@ -2431,7 +2664,15 @@ index d7d4af4..b22993e 100644
  #include <thread>
  #include <vector>
  
-@@ -175,6 +177,72 @@ namespace proc {
+@@ -41,6 +43,7 @@
+   // from_utf8() string conversion function
+   #include "platform/windows/misc.h"
+   #include "platform/windows/utils.h"
++  #include "platform/windows/window_control.h"
+ 
+   // _SH constants for _wfsopen()
+   #include <share.h>
+@@ -175,6 +178,72 @@ namespace proc {
  #endif
    }
  
@@ -2504,7 +2745,7 @@ index d7d4af4..b22993e 100644
    int proc_t::execute(const ctx_t& app, std::shared_ptr<rtsp_stream::launch_session_t> launch_session) {
      if (_app_id == input_only_app_id) {
        terminate(false, false);
-@@ -288,6 +356,9 @@ namespace proc {
+@@ -288,6 +357,9 @@ namespace proc {
            target_fps *= 2;
          }
  
@@ -2514,7 +2755,7 @@ index d7d4af4..b22993e 100644
          std::wstring vdisplayName = VDISPLAY::createVirtualDisplay(
            device_uuid_str.c_str(),
            device_name.c_str(),
-@@ -306,10 +377,27 @@ namespace proc {
+@@ -306,10 +378,29 @@ namespace proc {
  
            // Don't change display settings when no params are given
            if (launch_session->width && launch_session->height && launch_session->fps) {
@@ -2531,8 +2772,10 @@ index d7d4af4..b22993e 100644
 +              config::video.dd.configuration_option != config::video_t::dd_t::config_option_e::ensure_only_display) {
 +            // 手机优先：远程期间手机这块屏当主屏（开始菜单、新窗口都出现在手机上），电脑显示器
 +            // 由镜像程序显示手机的画面；断开后虚拟屏消失，Windows 自动把主屏还给电脑显示器
-+            bool ok = VDISPLAY::keepPhysicalDisplaysActive(vdisplayName.c_str(), vdisplayName);
-+            BOOST_LOG(info) << "Phone screen is primary, PC monitors stay on (was "sv << platf::to_utf8(primaryBefore) << "): "sv << (ok ? "ok"sv : "failed"sv);
++            std::wstring keepDetail;
++            bool ok = VDISPLAY::keepPhysicalDisplaysActive(vdisplayName.c_str(), vdisplayName, &keepDetail);
++            BOOST_LOG(info) << "Phone screen is primary, PC monitors stay on (was "sv << platf::to_utf8(primaryBefore) << "): "sv << (ok ? "ok"sv : "failed"sv)
++                            << " ["sv << platf::to_utf8(keepDetail) << ']';
 +            // 桌面程序里可以关掉“电脑显示器镜像手机画面”
 +            if (remotedesk_settings().value("phone_mirror", true)) {
 +              start_phone_mirror(platf::to_utf8(vdisplayName), _env);
@@ -2542,7 +2785,104 @@ index d7d4af4..b22993e 100644
            // Check the ISOLATED DISPLAY configuration setting and rearrange the displays
            if (config::video.isolated_virtual_display_option == true) {
              // Apply the isolated display settings
-@@ -652,8 +740,26 @@ namespace proc {
+@@ -601,6 +692,96 @@ namespace proc {
+     return 0;
+   }
+ 
++  bool proc_t::swap_display_for(const std::string &unique_id, const std::string &client_name, int width, int height, int fps) {
++#ifdef _WIN32
++    if (!virtual_display || !_launch_session || display_name.empty() || vDisplayDriverStatus != VDISPLAY::DRIVER_STATUS::OK ||
++        width <= 0 || height <= 0) {
++      return false;
++    }
++
++    // 虚拟屏的身份，和 execute() 里建屏时的算法一样
++    std::string device_name;
++    std::string device_uuid_str;
++    uuid_util::uuid_t device_uuid;
++    if (_app.use_app_identity) {
++      device_name = _app.name;
++      if (_app.per_client_app_identity) {
++        std::string uid = unique_id;
++        device_uuid = uuid_util::uuid_t::parse(uid);
++        auto app_uuid = uuid_util::uuid_t::parse(_app.uuid);
++        device_uuid.b64[0] ^= app_uuid.b64[0];
++        device_uuid.b64[1] ^= app_uuid.b64[1];
++        device_uuid_str = device_uuid.string();
++      } else {
++        // 所有设备共用同一块屏：换不了，只能改大小
++        return false;
++      }
++    } else {
++      device_name = client_name;
++      device_uuid_str = unique_id;
++      device_uuid = uuid_util::uuid_t::parse(device_uuid_str);
++    }
++    GUID guid;
++    memcpy(&guid, &device_uuid, sizeof(GUID));
++    if (memcmp(&guid, &_launch_session->display_guid, sizeof(GUID)) == 0) {
++      return false;  // 已经是这台设备的屏
++    }
++
++    int target_fps = fps ? fps : 60000;
++    if (target_fps < 1000) {
++      target_fps *= 1000;
++    }
++    if (config::video.double_refreshrate) {
++      target_fps *= 2;
++    }
++
++    auto t0 = std::chrono::steady_clock::now();
++    auto old_guid = _launch_session->display_guid;
++    auto old_name = display_name;
++
++    // 1. 按这台设备的大小新建一块屏
++    std::wstring new_name = VDISPLAY::createVirtualDisplay(device_uuid_str.c_str(), device_name.c_str(), width, height, target_fps, guid);
++    if (new_name.empty()) {
++      BOOST_LOG(warning) << "Display swap for ["sv << client_name << "]: new virtual display has no name, keeping the old one"sv;
++      VDISPLAY::removeVirtualDisplay(guid);
++      return false;
++    }
++
++    // 2. 拿掉旧屏（旧的镜像程序会把窗口放回电脑显示器后自己退出）
++    VDISPLAY::resetOrientation(platf::from_utf8(old_name).c_str());
++    VDISPLAY::removeVirtualDisplay(old_guid);
++
++    // 3. 新屏按这台设备的大小、当主屏
++    VDISPLAY::applyOrientedResolution(new_name.c_str(), width, height);
++    VDISPLAY::changeDisplaySettings(new_name.c_str(), width, height, target_fps);
++    std::wstring keepDetail;
++    bool primary_ok = VDISPLAY::keepPhysicalDisplaysActive(new_name.c_str(), new_name, &keepDetail);
++
++    _launch_session->display_guid = guid;
++    display_name = platf::to_utf8(new_name);
++    config::video.output_name = display_name;
++    if (mode_changed_display == old_name) {
++      mode_changed_display = display_name;
++    }
++
++    // 4. 新的镜像程序（把窗口挪到新屏上）
++    if (remotedesk_settings().value("phone_mirror", true)) {
++      start_phone_mirror(display_name, _env);
++    }
++    std::thread([display = display_name]() {
++      std::this_thread::sleep_for(std::chrono::milliseconds(900));
++      window_control::refit_after_resize(display);
++    }).detach();
++
++    BOOST_LOG(info) << "Display swap for ["sv << client_name << "]: "sv << old_name << " -> "sv << display_name << ' ' << width << 'x' << height
++                    << " (primary "sv << (primary_ok ? "ok"sv : "failed"sv) << ", "sv
++                    << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() << " ms)"sv;
++    return true;
++#else
++    return false;
++#endif
++  }
++
+   void proc_t::resume() {
+     BOOST_LOG(info) << "Session resuming for app [" << _app_name << "].";
+ 
+@@ -652,8 +833,26 @@ namespace proc {
      }
  
      if (_app.terminate_on_pause) {
@@ -2571,7 +2911,7 @@ index d7d4af4..b22993e 100644
        return;
      }
  
-@@ -758,6 +864,9 @@ namespace proc {
+@@ -758,6 +957,9 @@ namespace proc {
  
      bool used_virtual_display = vDisplayDriverStatus == VDISPLAY::DRIVER_STATUS::OK && _launch_session && _launch_session->virtual_display;
      if (used_virtual_display) {
@@ -2582,10 +2922,29 @@ index d7d4af4..b22993e 100644
          BOOST_LOG(info) << "Virtual Display removed successfully";
        } else if (this->virtual_display) {
 diff --git a/src/process.h b/src/process.h
-index 2f52d7f..56508d7 100644
+index 2f52d7f..60d6830 100644
 --- a/src/process.h
 +++ b/src/process.h
-@@ -194,6 +194,13 @@ namespace proc {
+@@ -136,6 +136,18 @@ namespace proc {
+     std::string get_last_run_app_name();
+     std::string get_running_app_uuid();
+     boost::process::v1::environment get_env();
++
++    // 远程桌面：正在运行的程序自己设的缩放比例（100 = 不缩放），接回会话时算屏幕大小要用
++    int app_scale_factor() const {
++      return _app.scale_factor;
++    }
++
++    /**
++     * 远程桌面：换一台设备用电脑（手机接管投影仪、投影仪回来）时，给它换一块按它的大小新建的虚拟屏。
++     * 虚拟屏只有建它的设备的那些分辨率，别的设备的尺寸改不过去。连着的其他设备不断开，跟着换到新屏上。
++     * 已经是这台设备的屏幕时什么也不做，返回 false。
++     */
++    bool swap_display_for(const std::string &unique_id, const std::string &device_name, int width, int height, int fps);
+     void resume();
+     void pause();
+     void terminate(bool immediate = false, bool needs_refresh = true);
+@@ -194,6 +206,13 @@ namespace proc {
  
    extern proc_t proc;
  
@@ -2667,7 +3026,7 @@ index c426bd9..fecb845 100644
     * @brief Terminates all running streaming sessions.
     */
 diff --git a/src/stream.cpp b/src/stream.cpp
-index bceeb93..9ffc7dd 100644
+index bceeb93..645f520 100644
 --- a/src/stream.cpp
 +++ b/src/stream.cpp
 @@ -35,6 +35,16 @@ extern "C" {
@@ -2705,7 +3064,7 @@ index bceeb93..9ffc7dd 100644
  };
  
  namespace asio = boost::asio;
-@@ -86,6 +100,58 @@ using namespace std::literals;
+@@ -86,6 +100,65 @@ using namespace std::literals;
  
  namespace stream {
  
@@ -2748,6 +3107,13 @@ index bceeb93..9ffc7dd 100644
 +        if (res != DISP_CHANGE_SUCCESSFUL) {
 +          BOOST_LOG(warning) << "Resize display: Windows refused "sv << width << 'x' << height << " ("sv << res << "), stream will be letterboxed"sv;
 +        }
++        {
++          // 远程桌面：Windows 有时说成功但实际没变，读回来记一笔
++          DEVMODEW now {};
++          now.dmSize = sizeof(now);
++          EnumDisplaySettingsW(name.c_str(), ENUM_CURRENT_SETTINGS, &now);
++          BOOST_LOG(info) << "Resize display: screen is now "sv << now.dmPelsWidth << 'x' << now.dmPelsHeight << " orientation "sv << now.dmDisplayOrientation;
++        }
 +#endif
 +        resize_events->raise(std::make_pair(width, height));
 +#ifdef _WIN32
@@ -2764,15 +3130,67 @@ index bceeb93..9ffc7dd 100644
    enum class socket_e : int {
      video,  ///< Video
      audio  ///< Audio
-@@ -374,6 +440,7 @@ namespace stream {
+@@ -374,8 +447,14 @@ namespace stream {
  
        safe::mail_raw_t::event_t<bool> idr_events;
        safe::mail_raw_t::event_t<std::pair<int64_t, int64_t>> invalidate_ref_frames_events;
 +      safe::mail_raw_t::event_t<std::pair<int, int>> resize_events;
  
        std::unique_ptr<platf::deinit_t> qos;
++
++      // 远程桌面：这台设备要的电脑屏幕大小（连接时的大小，转屏后更新）
++      int want_width = 0;
++      int want_height = 0;
++      int want_fps = 0;
      } video;
-@@ -1034,6 +1101,38 @@ namespace stream {
+ 
+     struct {
+@@ -927,6 +1006,36 @@ namespace stream {
+     return 0;
+   }
+ 
++  // 远程桌面：几台设备同时连着（投影仪在后台保持连接，又拿起手机）时，正在操作的那台决定电脑屏幕的大小。
++  // 记的是连接编号，不是指针（连接结束后地址可能被新连接复用）。
++  static std::atomic<std::uint32_t> display_size_owner {0};
++  static std::mutex display_owner_mutex;
++  static std::string display_owner_device;  // 当前主人的设备编号（配对证书的 uuid），投影仪查“屏幕是不是我的”用
++
++  static void set_display_owner(session_t *session) {
++    display_size_owner = session->launch_session_id;
++    std::lock_guard lg {display_owner_mutex};
++    display_owner_device = session->device_uuid;
++  }
++
++  std::string display_owner_uuid() {
++    std::lock_guard lg {display_owner_mutex};
++    return display_owner_device;
++  }
++
++  static void claim_display_size(session_t *session) {
++    if (display_size_owner.load() == session->launch_session_id) {
++      return;
++    }
++    set_display_owner(session);
++    int w = session->video.want_width, h = session->video.want_height;
++    if (w <= 0 || h <= 0) {
++      return;
++    }
++    BOOST_LOG(info) << "Display follows ["sv << session->device_name << "] (now operating): "sv << w << 'x' << h;
++    display_resize::request(session->video.resize_events, w, h);
++  }
++
+   void controlBroadcastThread(control_server_t *server) {
+     server->map(packetTypes[IDX_PERIODIC_PING], [](session_t *session, const std::string_view &payload) {
+       BOOST_LOG(verbose) << "type [IDX_PERIODIC_PING]"sv;
+@@ -998,6 +1107,7 @@ namespace stream {
+         std::copy(payload.end() - 16, payload.end(), std::begin(iv));
+       }
+ 
++      claim_display_size(session);
+       input::passthrough(session->input, std::move(plaintext), session->permission);
+     });
+ 
+@@ -1034,6 +1144,41 @@ namespace stream {
        }
      });
  
@@ -2793,6 +3211,9 @@ index bceeb93..9ffc7dd 100644
 +      width = std::clamp(width, 320, 8192) & ~1;
 +      height = std::clamp(height, 320, 8192) & ~1;
 +      BOOST_LOG(info) << "type [IDX_RESIZE_DISPLAY]: "sv << width << 'x' << height << " from ["sv << session->device_name << ']';
++      session->video.want_width = width;
++      session->video.want_height = height;
++      set_display_owner(session);
 +
 +      display_resize::request(session->video.resize_events, width, height);
 +    });
@@ -2811,7 +3232,15 @@ index bceeb93..9ffc7dd 100644
      server->map(packetTypes[IDX_SET_CLIPBOARD], [server](session_t *session, const std::string_view &payload) {
        BOOST_LOG(info) << "type [IDX_SET_CLIPBOARD]: "sv << payload << " size: " << payload.size();
  
-@@ -1956,6 +2055,15 @@ namespace stream {
+@@ -1112,6 +1257,7 @@ namespace stream {
+       // IDX_INPUT_DATA callback will attempt to decrypt unencrypted data, therefore we need pass it directly
+       if (type == packetTypes[IDX_INPUT_DATA]) {
+         plaintext.erase(std::begin(plaintext), std::begin(plaintext) + 4);
++        claim_display_size(session);
+         input::passthrough(session->input, std::move(plaintext), session->permission);
+       } else {
+         server->call(type, session, next_payload, true);
+@@ -1956,6 +2102,15 @@ namespace stream {
        return session.device_uuid;
      }
  
@@ -2827,19 +3256,74 @@ index bceeb93..9ffc7dd 100644
      bool uuid_match(const session_t &session, const std::string_view& uuid) {
        return session.device_uuid == uuid;
      }
-@@ -2172,6 +2280,7 @@ namespace stream {
+@@ -1989,6 +2144,12 @@ namespace stream {
+       session.shutdown_event->raise(true);
+     }
+ 
++    void want_size(const session_t& session, int& width, int& height, int& fps) {
++      width = session.video.want_width;
++      height = session.video.want_height;
++      fps = session.video.want_fps;
++    }
++
+     void graceful_stop(session_t& session) {
+       while_starting_do_nothing(session.state);
+       auto expected = state_e::RUNNING;
+@@ -2015,6 +2176,10 @@ namespace stream {
+         if (send(session, payload)) {
+           TUPLE_2D(port, addr, platf::from_sockaddr_ex((sockaddr *) &session.control.peer->address.address));
+           BOOST_LOG(warning) << "Couldn't send termination code to ["sv << addr << ':' << port << ']';
++        } else {
++          // 远程桌面：给“正常结束”的通知一点时间发出去再断开。马上断的话设备只收到“连接断了”，
++          // 会当成网络问题自动重连（手机被投影仪接管后又马上连回来抢屏幕）
++          std::this_thread::sleep_for(std::chrono::milliseconds(300));
+         }
+       }
+ 
+@@ -2116,11 +2281,17 @@ namespace stream {
+       session.videoThread = std::thread {videoThread, &session};
+ 
+       session.state.store(state_e::RUNNING, std::memory_order_relaxed);
++      set_display_owner(&session);
+ 
+       // If this is the first session, invoke the platform callbacks
+       if (++running_sessions == 1) {
+         platf::streaming_will_start();
+         proc::proc.resume();
++      } else if (session.video.want_width > 0 && session.video.want_height > 0) {
++        // 远程桌面：别的设备还连着（比如投影仪在后台），这台新连进来的设备说了算：
++        // 走和转屏一样的流程，电脑屏幕改成它的大小，它的视频编码也按新大小重建
++        BOOST_LOG(info) << "Display goes to newly connected ["sv << session.device_name << "]: "sv << session.video.want_width << 'x' << session.video.want_height;
++        display_resize::request(session.video.resize_events, session.video.want_width, session.video.want_height);
+       }
+ 
+       if (!session.do_cmds.empty()) {
+@@ -2172,6 +2343,10 @@ namespace stream {
  
        session->video.idr_events = mail->event<bool>(mail::idr);
        session->video.invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
 +      session->video.resize_events = mail->event<std::pair<int, int>>(mail::video_resize);
++      session->video.want_width = launch_session.width;
++      session->video.want_height = launch_session.height;
++      session->video.want_fps = launch_session.fps;
        session->video.lowseq = 0;
        session->video.ping_payload = launch_session.av_ping_payload;
        if (config.encryptionFlagsEnabled & SS_ENC_VIDEO) {
 diff --git a/src/stream.h b/src/stream.h
-index 1aa08f4..930ca10 100644
+index 1aa08f4..e4c4239 100644
 --- a/src/stream.h
 +++ b/src/stream.h
-@@ -49,6 +49,9 @@ namespace stream {
+@@ -38,6 +38,9 @@ namespace stream {
+     std::optional<int> gcmap;
+   };
+ 
++  // RemoteDesk: the device (client cert uuid) whose screen size the virtual display currently follows
++  std::string display_owner_uuid();
++
+   namespace session {
+     enum class state_e : int {
+       STOPPED,  ///< The session is stopped
+@@ -49,7 +52,12 @@ namespace stream {
      std::shared_ptr<session_t> alloc(config_t &config, rtsp_stream::launch_session_t &launch_session);
      std::string uuid(const session_t& session);
      bool uuid_match(const session_t& session, const std::string_view& uuid);
@@ -2847,8 +3331,11 @@ index 1aa08f4..930ca10 100644
 +    std::string device_name(const session_t& session);
 +    std::string peer_address(const session_t& session);
      bool update_device_info(session_t& session, const std::string& name, const crypto::PERM& newPerm);
++    // RemoteDesk: the screen size / refresh rate this device wants (from connecting, updated when it rotates)
++    void want_size(const session_t& session, int& width, int& height, int& fps);
      int start(session_t &session, const std::string &addr_string);
      void stop(session_t &session);
+     void graceful_stop(session_t& session);
 diff --git a/src/video.cpp b/src/video.cpp
 index fc0b0ef..6a459ec 100644
 --- a/src/video.cpp
@@ -6951,10 +7438,10 @@ index 0000000..3dad289
 +}
 diff --git a/tools/remotedesk-helper.cpp b/tools/remotedesk-helper.cpp
 new file mode 100644
-index 0000000..d0b08e8
+index 0000000..dc463f9
 --- /dev/null
 +++ b/tools/remotedesk-helper.cpp
-@@ -0,0 +1,1668 @@
+@@ -0,0 +1,1670 @@
 +// remotedesk-helper: small tasks Apollo runs *as the logged-in user* for the iPhone remote.
 +//
 +//   remotedesk-helper getdpi <\\.\DISPLAYn>             -> {"current":200,"recommended":100,"min":100,"max":300}
@@ -8399,9 +8886,11 @@ index 0000000..d0b08e8
 +    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 +    g_display = display;
 +
-+    // One mirror at a time
-+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\RemoteDeskMirror");
-+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
++    // One mirror at a time. 换屏时（手机接管投影仪、投影仪回来）旧屏的镜像程序要半秒左右才发现屏没了、
++    // 收拾完退出：等它（最多 10 秒），别一看有旧的就自己退出（那样新屏就没有镜像了）
++    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\RemoteDeskMirror");
++    DWORD got = mutex ? WaitForSingleObject(mutex, 10000) : WAIT_FAILED;
++    if (got != WAIT_OBJECT_0 && got != WAIT_ABANDONED) {
 +      return 0;
 +    }
 +

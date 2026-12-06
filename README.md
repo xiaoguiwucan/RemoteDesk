@@ -1,6 +1,6 @@
 # 远程桌面 RemoteDesk
 
-**用 iPhone 远程操作自己的 Windows 电脑。在家走局域网，在外面走你自己的服务器，不经过任何第三方。**
+**用 iPhone、电视 / 投影仪远程操作自己的 Windows 电脑。在家走局域网，在外面走你自己的服务器，不经过任何第三方。**
 
 <p align="center">
   <img src="docs/images/phone-home.png" width="260" alt="手机主页">
@@ -9,6 +9,8 @@
   &nbsp;
   <img src="docs/images/phone-settings.png" width="200" alt="手机设置">
 </p>
+
+<p align="center"><img src="docs/images/tv-home.png" width="820" alt="电视 / 投影仪版首页"></p>
 
 <p align="center"><img src="docs/images/desktop-overview.png" width="820" alt="电脑端总览"></p>
 
@@ -20,6 +22,7 @@
 
 - [它能做什么](#它能做什么)
 - [远程画面里的手机化操作](#远程画面里的手机化操作)
+- [电视 / 投影仪版](#电视--投影仪版)
 - [工作原理](#工作原理)
 - [需要准备什么](#需要准备什么)
 - [下载](#下载)
@@ -92,6 +95,30 @@
 - **流量统计**：工具面板 →“流量统计”，或“设置 → 显示 → 流量统计”。公网里走蜂窝数据的部分另外标出。
 - **画质按线路**：“画质与声音”里的画质和帧率按线路分开记。局域网不限，公网默认 15M · 60 帧，蜂窝数据默认 5M · 60 帧。
 
+## 电视 / 投影仪版
+
+1.0.5 新增。装在 Android 电视、投影仪、电视盒子上，用遥控器操作电脑，适合在大屏上看网页、用 Claude / DeepSeek 聊天。
+
+| 首页（和 iPhone 版同一套界面） | 正在连接 |
+|---|---|
+| <img src="docs/images/tv-home.png" alt="电视版首页"> | <img src="docs/images/tv-connecting.png" alt="正在连接"> |
+| **电脑端推过来的“添加”请求，按确认就配好** | **设置：只留电视上用得到的** |
+| <img src="docs/images/tv-add.png" alt="添加电脑"> | <img src="docs/images/tv-settings.png" alt="设置"> |
+
+**遥控器怎么用**
+
+| 按键 | 作用 |
+|---|---|
+| 方向键 | 在电脑画面的按钮之间跳（蓝色高亮框）；也可以在工具栏里换成移动光标 |
+| 按住上 / 下 | 连续滚动页面，越按越快 |
+| 确认键 | 点击；长按是右键。Claude 里快速连按两下 = Tab |
+| 返回键 | 浏览器、文件夹、Claude、DeepSeek 里是“后退”，其它程序是 Esc；长按断开 |
+| 菜单键 | 工具栏：切换程序、显示桌面、开始菜单、语音 / 打字输入、断开；Claude / DeepSeek 在前台时多一组专用键（发送、换行、新对话、停止生成、回到输入框） |
+| 语音键 | 按住说话，说完自动选中“发送”（需要电视上有带语音的输入法，例如搜狗输入法 TV 版） |
+| 主页键 | 离开远程画面，连接不断，角落留一个小窗；在任何地方快速按两下回到电脑 |
+
+**和手机一起用**：谁主动去连就按谁的来。投影仪正在用时手机连上来，投影仪自动退到小窗待命，电脑屏幕换成手机的比例；投影仪按两下主页键回来时，手机断开，屏幕换回投影仪的比例。
+
 ## 工作原理
 
 ```
@@ -116,6 +143,7 @@
 |---|---|---|
 | Windows 电脑 | Windows 10 / 11（64 位） | NVIDIA、AMD、Intel 显卡都可以，核显也行 |
 | iPhone | iOS 15 及以上 | 没有上架 App Store，需要自己签名安装 |
+| 电视 / 投影仪 / 盒子（可选） | Android 9 及以上 | 安装包已签名，直接安装；要能安装“未知来源”的应用 |
 | 苹果开发者证书 | `.p12` 证书 + `.mobileprovision` 描述文件 | 用来给 App 签名 |
 | Linux 云服务器（可选） | 有公网 IP，1 核 1G 就够 | 只在外面用（4G/5G）才需要；阿里云、腾讯云、华为云、海外 VPS 都行，系统推荐 Ubuntu |
 
@@ -125,12 +153,13 @@
 
 到 [**Releases**](../../releases/latest) 下载。文件名格式是 `RemoteDesk-版本号-平台-架构-类型`，各版本的改动见 [更新日志](CHANGELOG.md)。
 
-| 文件（以 1.0.4 为例） | 是什么 | 用在哪 |
+| 文件（以 1.0.5 为例） | 是什么 | 用在哪 |
 |---|---|---|
-| `RemoteDesk-1.0.4-full.zip` | **完整发布包（推荐）**：下面所有文件、源码补丁和《部署说明》 | 下载这一个就够了 |
-| `RemoteDesk-1.0.4-windows-x64-setup.exe` | 电脑端安装包，已包含远程服务 | Windows 10 / 11 64 位 |
-| `RemoteDesk-1.0.4-ios-arm64-unsigned.ipa` | 手机 App，未签名 | iPhone，iOS 15+，要用自己的证书签名 |
-| `RemoteDesk-1.0.4-server-linux.sh` | 中转服务器脚本 | Linux 服务器，x86_64 / ARM64 通用；一般不用单独下载，电脑端“一键配置”会自动上传 |
+| `RemoteDesk-1.0.5-full.zip` | **完整发布包（推荐）**：下面所有文件、源码补丁和《部署说明》 | 下载这一个就够了 |
+| `RemoteDesk-1.0.5-windows-x64-setup.exe` | 电脑端安装包，已包含远程服务 | Windows 10 / 11 64 位 |
+| `RemoteDesk-1.0.5-ios-arm64-unsigned.ipa` | 手机 App，未签名 | iPhone，iOS 15+，要用自己的证书签名 |
+| `RemoteDesk-1.0.5-android-tv-armv7.apk` | 电视 / 投影仪 App，已签名 | Android 9+ 的电视、投影仪、电视盒子 |
+| `RemoteDesk-1.0.5-server-linux.sh` | 中转服务器脚本 | Linux 服务器，x86_64 / ARM64 通用；一般不用单独下载，电脑端“一键配置”会自动上传 |
 
 ## 快速开始
 
@@ -138,7 +167,7 @@
 
 ### 第 1 步：安装电脑端
 
-1. 运行 `2-电脑端\RemoteDesk-1.0.4-windows-x64-setup.exe`。
+1. 运行 `2-电脑端\RemoteDesk-1.0.5-windows-x64-setup.exe`。
    - Windows 提示“已保护你的电脑”时，点“**更多信息 → 仍要运行**”（安装包没有购买代码签名证书）。
 2. 安装时会自动装好远程服务。如果弹出“是否安装此设备软件”（虚拟显示器驱动），点“**安装**”。
 3. 装完会自动打开电脑端，按总览页的“**快速开始**”设置一个管理账号。
@@ -163,7 +192,7 @@
 
 ### 第 3 步：给手机 App 签名并安装
 
-压缩包里的 `RemoteDesk-1.0.4-ios-arm64-unsigned.ipa` 是未签名的，要用你自己的证书签名。
+压缩包里的 `RemoteDesk-1.0.5-ios-arm64-unsigned.ipa` 是未签名的，要用你自己的证书签名。
 
 **在 Mac 上**用附带的脚本：
 
@@ -171,7 +200,7 @@
 bash resign-ipa.sh -c 你的证书.p12 -p 你的描述文件.mobileprovision
 ```
 
-- 运行时会问证书密码，不会显示也不会保存。签好后得到 `RemoteDesk-1.0.4-ios-arm64-signed.ipa`。
+- 运行时会问证书密码，不会显示也不会保存。签好后得到 `RemoteDesk-1.0.5-ios-arm64-signed.ipa`。
 - 用 Xcode（窗口 → 设备与模拟器，把 ipa 拖进去）、Apple Configurator 或爱思助手装到手机上。
 - 在 Windows 上也可以用爱思助手的“IPA 签名”或 Sideloadly 签名安装。
 - 普通的开发证书加描述文件就能签，手机的 UDID 要在描述文件里。
@@ -183,6 +212,19 @@ bash resign-ipa.sh -c 你的证书.p12 -p 你的描述文件.mobileprovision
 3. 手机会自动添加这台电脑、完成配对并开始连接。二维码 3 分钟内有效，只能用一次。
 
 <p align="center"><img src="docs/images/desktop-devices.png" width="700" alt="扫码添加手机"></p>
+
+### 第 5 步（可选）：添加电视 / 投影仪
+
+1. 把 `4-电视端\RemoteDesk-1.0.5-android-tv-armv7.apk` 装到电视上：U 盘拷过去用电视的文件管理器打开，或者用 `adb install`。电视提示“未知来源”时在设置里允许。
+2. 在电视上打开一次“远程桌面 TV”。
+3. 电脑端“**设备与配对 → 添加电视 / 投影仪**”里会出现这台电视，点“**添加**”，在电视上用遥控器按确认，就配好了。
+4. 想用“悬浮入口”（离开后角落留小窗、双击主页键回来），要开启一次无障碍服务：电视设置里有“无障碍”的，打开“远程桌面 TV 悬浮入口”；没有这个设置页的（很多投影仪），在电脑上用 adb 执行：
+
+```bash
+adb connect 电视的IP:5555
+adb shell settings put secure enabled_accessibility_services com.remotedesk.tv/com.remotedesk.tv.TvAccessService
+adb shell settings put secure accessibility_enabled 1
+```
 
 ## 电脑端界面
 
@@ -229,6 +271,12 @@ IP 填错了，或者安全组没放行 22 端口。
 **电脑重启后手机连不上，或者画面比例不对、黑屏**
 多半是 Windows 的显示方式变成了“复制”（几块屏显示同样的内容），远程服务建不出给手机用的那块屏。在电脑上按 Win+P，选“扩展”或“仅第二屏幕”，再重新连接。笔记本接着外接屏时，也可以合上笔记本的盖子。
 
+**电视 / 投影仪在电脑端“添加电视 / 投影仪”里找不到**
+电视要和电脑连同一个路由器，并且打开过一次“远程桌面 TV”。有的路由器开了“AP 隔离”会挡住设备互相发现，关掉后再点“重新搜索”。
+
+**电视上按两下主页键没反应**
+悬浮入口要开启一次无障碍服务，见上面“第 5 步”的第 4 条。
+
 **在 Claude 桌面版里点输入栏，键盘没有自动弹出**
 已知问题。Claude 桌面版这类 Chromium / Electron 内核的程序平时不对外提供界面信息，电脑端判断不出焦点在输入框上。点悬浮球打开工具面板再点“键盘”，或三指轻点画面，手动打开键盘即可。
 
@@ -260,7 +308,7 @@ IP 填错了，或者安全组没放行 22 端口。
 | `desktop/tools/` | `quic-relay.cpp`：绕过本机代理时用的 UDP 转发器 |
 | `server/` | `remotedesk-server.sh`：中转服务器安装脚本。一键配置就是自动上传并运行它；装好后服务器上可以直接用 `remotedesk-server status / code / uninstall` |
 | `ios/` | `resign-ipa.sh`：在 Mac 上用自己的证书签名 IPA |
-| `patches/` | 手机 App（moonlight-ios）和远程服务（Apollo）的修改补丁，以及还原和编译方法 |
+| `patches/` | 手机 App（moonlight-ios）、电视版（moonlight-android）和远程服务（Apollo）的修改补丁，以及还原和编译方法 |
 | `docs/` | 部署说明、截图 |
 
 ## 自己编译
@@ -283,12 +331,13 @@ npm run dist        # 输出 dist/RemoteDesk-<版本>-windows-x64-setup.exe
   - `remotedesk-helper.exe`（`APOLLO_TOOLS`）。
 - 一键配置用的服务器文件：把 frp 0.71.1 的 `linux_amd64`、`linux_arm64` 压缩包和 frp 的 LICENSE（改名为 `frp-LICENSE.txt`）放进 `server/`，再把环境变量 `SERVER_DIR` 指向 `server/`。
 
-**手机 App 和远程服务**：见 [patches/README.md](patches/README.md)。
+**手机 App、电视版和远程服务**：见 [patches/README.md](patches/README.md)。
 
 ## 开源许可与致谢
 
 本仓库以 [GPLv3](LICENSE) 发布。感谢这些开源项目：
 
 - [Moonlight for iOS](https://github.com/moonlight-stream/moonlight-ios)（GPLv3）：手机 App 的基础。
+- [Moonlight for Android](https://github.com/moonlight-stream/moonlight-android)（GPLv3）：电视 / 投影仪版的基础。
 - [Apollo](https://github.com/ClassicOldSong/Apollo) / [Sunshine](https://github.com/LizardByte/Sunshine)（GPLv3）：远程服务的基础。
 - [frp](https://github.com/fatedier/frp)（Apache-2.0）：外网中转。

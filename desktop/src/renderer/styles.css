@@ -356,3 +356,17 @@ main { padding-bottom: 18px; }
 .qr-meta span.ok { color: #9ff0c4; }
 .qr-meta span.bad { color: #ffb3b5; }
 .qr-card .row .hint { margin-top: 0; margin-left: 12px; }
+
+/* 电视 / 投影仪 */
+.tv-card { padding: 20px 24px; margin-bottom: 8px; }
+.tv-head { display: flex; align-items: flex-start; gap: 16px; }
+.tv-icon { flex: none; width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center; font-size: 22px; background: linear-gradient(135deg, #ff8a3d, #f8556d); }
+.tv-intro { flex: 1; min-width: 0; }
+.tv-intro h3 { margin: 0 0 6px; font-size: 16px; }
+.tv-intro p { margin: 0; font-size: 13px; color: var(--sub); line-height: 1.7; }
+.tv-list { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+.tv-row { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 12px; background: rgba(255,255,255,.05); border: 1px solid var(--line); }
+.tv-row-main { flex: 1; min-width: 0; }
+.tv-name { font-size: 15px; font-weight: 600; }
+.tv-sub { font-size: 12px; color: var(--faint); margin-top: 3px; }
+.tv-empty { font-size: 13px; color: var(--faint); padding: 10px 2px; line-height: 1.7; }
